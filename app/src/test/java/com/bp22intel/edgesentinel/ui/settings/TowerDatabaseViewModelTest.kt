@@ -597,15 +597,33 @@ class TowerDatabaseViewModelTest {
             towers.removeAll { it.mcc in mccs }
         }
 
+        override suspend fun deleteStaleTowers(mccs: List<Int>, importTimestamp: Long): Int {
+            val before = towers.size
+            towers.removeAll { it.mcc in mccs && it.updated < importTimestamp }
+            return before - towers.size
+        }
+
         override suspend fun getInstalledCountries(): List<Int> = towers.map { it.mcc }.distinct().sorted()
+
+        override suspend fun getTowerCountsByCountry(): List<com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount> {
+            return towers.groupBy { it.mcc }
+                .entries
+                .sortedBy { it.key }
+                .map { (mcc, list) ->
+                    com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount(mcc = mcc, towerCount = list.size)
+                }
+        }
 
         override suspend fun findTowersInArea(
             minLat: Double,
             maxLat: Double,
             minLng: Double,
-            maxLng: Double
+            maxLng: Double,
+            limit: Int
         ): List<KnownTowerEntity> {
             return towers.filter { it.latitude in minLat..maxLat && it.longitude in minLng..maxLng }
+                .sortedByDescending { it.samples }
+                .take(limit)
         }
     }
 

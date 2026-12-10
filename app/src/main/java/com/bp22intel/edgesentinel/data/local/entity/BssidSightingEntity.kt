@@ -7,6 +7,7 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
@@ -14,7 +15,12 @@ import androidx.room.PrimaryKey
  * edge_sentinel.db, so it is excluded from backup (backup_rules.xml,
  * data_extraction_rules.xml) and deleted by the panic wipe.
  */
-@Entity(tableName = "wifi_bssid_sightings")
+@Entity(
+    tableName = "wifi_bssid_sightings",
+    indices = [
+        Index(name = "index_wifi_bssid_sightings_last_seen", value = ["last_seen"])
+    ]
+)
 data class BssidSightingEntity(
     @PrimaryKey
     @ColumnInfo(name = "record_key")

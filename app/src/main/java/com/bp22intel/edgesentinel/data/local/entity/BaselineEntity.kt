@@ -12,9 +12,15 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "baselines")
+@Entity(
+    tableName = "baselines",
+    indices = [
+        Index(name = "index_baselines_updated_at", value = ["updated_at"])
+    ]
+)
 data class BaselineEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

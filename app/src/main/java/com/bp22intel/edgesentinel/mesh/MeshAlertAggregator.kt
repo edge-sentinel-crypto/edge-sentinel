@@ -54,7 +54,8 @@ class MeshAlertAggregator(private val localDeviceId: String) {
     private val _correlatedAlerts = MutableStateFlow<List<CorrelatedAlert>>(emptyList())
     val correlatedAlerts: StateFlow<List<CorrelatedAlert>> = _correlatedAlerts.asStateFlow()
 
-    // Track message IDs to avoid duplicates
+    // Track message IDs to avoid duplicates; guarded by stateLock
+    private val stateLock = Any()
     private val seenMessageIds = linkedSetOf<String>()
 
     /** Callback for cooperative geolocation observations. */
@@ -76,12 +77,28 @@ class MeshAlertAggregator(private val localDeviceId: String) {
     fun onAlertReceived(alert: MeshAlert) {
         // Ignore our own alerts bounced back and duplicates
         if (alert.deviceId == localDeviceId) return
-        if (!seenMessageIds.add(alert.messageId)) return
 
-        // Extract cooperative geolocation observation if peer shared position
-        if (alert.peerLatCoarse != null && alert.peerLngCoarse != null &&
-            alert.cellCid != null && alert.cellRsrp != null) {
-            onPeerObservation?.invoke(
+        val peerObs: MeshPeerObservation? = synchronized(stateLock) {
+            if (!seenMessageIds.add(alert.messageId)) return
+
+            // Cap the seen set
+            while (seenMessageIds.size > MAX_BUFFER_SIZE * 2) {
+                seenMessageIds.remove(seenMessageIds.first())
+            }
+
+            val current = _meshAlerts.value.toMutableList()
+            current.add(alert)
+
+            // Cap buffer size
+            while (current.size > MAX_BUFFER_SIZE) {
+                current.removeAt(0)
+            }
+
+            _meshAlerts.value = current
+            recorrelate()
+
+            if (alert.peerLatCoarse != null && alert.peerLngCoarse != null &&
+                alert.cellCid != null && alert.cellRsrp != null) {
                 MeshPeerObservation(
                     peerLat = alert.peerLatCoarse,
                     peerLng = alert.peerLngCoarse,
@@ -89,24 +106,15 @@ class MeshAlertAggregator(private val localDeviceId: String) {
                     rsrpDbm = alert.cellRsrp,
                     timestamp = alert.timestamp
                 )
-            )
+            } else {
+                null
+            }
         }
 
-        // Cap the seen set
-        while (seenMessageIds.size > MAX_BUFFER_SIZE * 2) {
-            seenMessageIds.remove(seenMessageIds.first())
+        // Extract cooperative geolocation observation outside lock
+        if (peerObs != null) {
+            onPeerObservation?.invoke(peerObs)
         }
-
-        val current = _meshAlerts.value.toMutableList()
-        current.add(alert)
-
-        // Cap buffer size
-        while (current.size > MAX_BUFFER_SIZE) {
-            current.removeAt(0)
-        }
-
-        _meshAlerts.value = current
-        recorrelate()
     }
 
     /** Correlate a local detection with mesh alerts to boost confidence. */
@@ -159,8 +167,10 @@ class MeshAlertAggregator(private val localDeviceId: String) {
 
     /** Remove stale alerts outside the correlation window. */
     fun pruneStale() {
-        val cutoff = System.currentTimeMillis() - CORRELATION_WINDOW_MS * 3
-        _meshAlerts.value = _meshAlerts.value.filter { it.timestamp > cutoff }
-        recorrelate()
+        synchronized(stateLock) {
+            val cutoff = System.currentTimeMillis() - CORRELATION_WINDOW_MS * 3
+            _meshAlerts.value = _meshAlerts.value.filter { it.timestamp > cutoff }
+            recorrelate()
+        }
     }
 }

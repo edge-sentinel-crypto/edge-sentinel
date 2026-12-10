@@ -134,7 +134,11 @@ class AlertExporter @Inject constructor(
     fun shareCsvExport(alerts: List<Alert>): Intent {
         val csv = generateCsv(alerts)
         val fileName = "edge_sentinel_alerts_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.csv"
-        val cacheDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val cacheDir = File(context.cacheDir, "exports").apply {
+            mkdirs()
+            // Remove stale plaintext CSV exports before writing a new one
+            listFiles()?.filter { it.isFile && it.name.endsWith(".csv") }?.forEach { it.delete() }
+        }
         val csvFile = File(cacheDir, fileName).apply { writeText(csv) }
 
         val uri = FileProvider.getUriForFile(
@@ -161,10 +165,17 @@ class AlertExporter @Inject constructor(
     }
 
     private fun String.csvEscape(): String {
-        return if (contains(',') || contains('"') || contains('\n')) {
-            "\"${replace("\"", "\"\"")}\""
+        val neutralized = if (isNotEmpty() && first() in charArrayOf('=', '+', '-', '@', '\t', '\r')) {
+            "'$this"
         } else {
             this
+        }
+        return if (neutralized.contains(',') || neutralized.contains('"') ||
+            neutralized.contains('\n') || neutralized.contains('\r')
+        ) {
+            "\"${neutralized.replace("\"", "\"\"")}\""
+        } else {
+            neutralized
         }
     }
 }

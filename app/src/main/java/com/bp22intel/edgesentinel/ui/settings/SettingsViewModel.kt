@@ -21,9 +21,11 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.bp22intel.edgesentinel.BuildConfig
 import com.bp22intel.edgesentinel.domain.model.DetectionSensitivity
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -94,7 +97,9 @@ class SettingsViewModel @Inject constructor(
     val isRooted: StateFlow<Boolean> = _isRooted.asStateFlow()
 
     init {
-        _isRooted.value = checkRootAccess()
+        viewModelScope.launch {
+            _isRooted.value = withContext(Dispatchers.IO) { checkRootAccess() }
+        }
     }
 
     fun setMonitoringEnabled(enabled: Boolean) {
@@ -151,22 +156,24 @@ class SettingsViewModel @Inject constructor(
     fun exportLogs(context: Context) {
         viewModelScope.launch {
             try {
-                val logDir = File(context.cacheDir, "logs")
-                logDir.mkdirs()
-                val logFile = File(logDir, "edge_sentinel_log_${System.currentTimeMillis()}.txt")
-                logFile.writeText(
-                    "Edge Sentinel Log Export\n" +
-                        "Timestamp: ${System.currentTimeMillis()}\n" +
-                        "App Version: 1.0.0\n" +
-                        "Device: ${android.os.Build.MODEL}\n" +
-                        "Android: ${android.os.Build.VERSION.RELEASE}\n"
-                )
+                val uri = withContext(Dispatchers.IO) {
+                    val logDir = File(context.cacheDir, "logs")
+                    logDir.mkdirs()
+                    val logFile = File(logDir, "edge_sentinel_log_${System.currentTimeMillis()}.txt")
+                    logFile.writeText(
+                        "Edge Sentinel Log Export\n" +
+                            "Timestamp: ${System.currentTimeMillis()}\n" +
+                            "App Version: ${BuildConfig.VERSION_NAME}\n" +
+                            "Device: ${android.os.Build.MODEL}\n" +
+                            "Android: ${android.os.Build.VERSION.RELEASE}\n"
+                    )
 
-                val uri = FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    logFile
-                )
+                    FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        logFile
+                    )
+                }
 
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"

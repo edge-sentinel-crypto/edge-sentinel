@@ -99,6 +99,7 @@ fun TravelModeScreen(
     travelState: TravelModeState = TravelModeState(),
     checkedItems: Set<String> = emptySet(),
     isWiping: Boolean = false,
+    isExporting: Boolean = false,
     onBack: () -> Unit = {},
     onActivate: () -> Unit = {},
     onDeactivate: () -> Unit = {},
@@ -347,38 +348,60 @@ fun TravelModeScreen(
         item {
             Button(
                 onClick = { showExportDialog = true },
+                enabled = !isExporting && !isWiping,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SurfaceVariant,
                     contentColor = TextPrimary
                 )
             ) {
-                Icon(
-                    Icons.Default.Share,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Export Travel Data (Encrypted)")
+                if (isExporting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = AccentBlue
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Exporting Travel Data...")
+                } else {
+                    Icon(
+                        Icons.Default.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Export Travel Data (Encrypted)")
+                }
             }
         }
 
         item {
             Button(
                 onClick = { showWipeConfirm = true },
+                enabled = !isWiping && !isExporting,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SurfaceVariant,
                     contentColor = StatusSuspicious
                 )
             ) {
-                Icon(
-                    Icons.Default.Delete,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Wipe Travel Data")
+                if (isWiping) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = StatusSuspicious
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Wiping Travel Data...")
+                } else {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Wipe Travel Data")
+                }
             }
         }
 
@@ -390,6 +413,7 @@ fun TravelModeScreen(
         item {
             Button(
                 onClick = { showPanicConfirm = true },
+                enabled = !isWiping && !isExporting,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = StatusThreat,
@@ -402,7 +426,7 @@ fun TravelModeScreen(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("PANIC WIPE — Erase All Data", fontWeight = FontWeight.Bold)
+                Text("PANIC WIPE - Erase All Data", fontWeight = FontWeight.Bold)
             }
         }
 

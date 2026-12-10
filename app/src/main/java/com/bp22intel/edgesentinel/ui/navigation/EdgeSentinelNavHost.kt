@@ -14,6 +14,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Map
@@ -30,11 +33,14 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hierarchy
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -47,25 +53,25 @@ import com.bp22intel.edgesentinel.ui.alerts.AlertListScreen
 import com.bp22intel.edgesentinel.ui.baseline.BaselineScreen
 import com.bp22intel.edgesentinel.ui.bluetooth.BluetoothScreen
 import com.bp22intel.edgesentinel.ui.cellinfo.CellInfoScreen
+import com.bp22intel.edgesentinel.ui.components.PermissionGate
 import com.bp22intel.edgesentinel.ui.dashboard.DashboardScreen
 import com.bp22intel.edgesentinel.ui.map.ThreatMapScreen
-import com.bp22intel.edgesentinel.ui.components.PermissionGate
 import com.bp22intel.edgesentinel.ui.mesh.MeshScreen
 import com.bp22intel.edgesentinel.ui.network.NetworkIntegrityScreen
 import com.bp22intel.edgesentinel.ui.onboarding.OnboardingScreen
+import com.bp22intel.edgesentinel.ui.onboarding.OnboardingViewModel
 import com.bp22intel.edgesentinel.ui.settings.CalibrationScreen
 import com.bp22intel.edgesentinel.ui.settings.SettingsScreen
 import com.bp22intel.edgesentinel.ui.settings.TowerDatabaseScreen
 import com.bp22intel.edgesentinel.ui.sweep.SweepModeScreen
-import com.bp22intel.edgesentinel.ui.travel.TravelModeScreen
-import com.bp22intel.edgesentinel.ui.travel.TravelModeViewModel
-import com.bp22intel.edgesentinel.ui.wifi.WifiScreen
+import com.bp22intel.edgesentinel.ui.theme.BackgroundPrimary
 import com.bp22intel.edgesentinel.ui.theme.StatusClear
 import com.bp22intel.edgesentinel.ui.theme.Surface
 import com.bp22intel.edgesentinel.ui.theme.TextPrimary
 import com.bp22intel.edgesentinel.ui.theme.TextSecondary
-import androidx.compose.runtime.collectAsState
-import androidx.hilt.navigation.compose.hiltViewModel
+import com.bp22intel.edgesentinel.ui.travel.TravelModeScreen
+import com.bp22intel.edgesentinel.ui.travel.TravelModeViewModel
+import com.bp22intel.edgesentinel.ui.wifi.WifiScreen
 
 /**
  * Navigation routes for the app.
@@ -109,29 +115,45 @@ enum class BottomNavTab(
 }
 
 @Composable
-fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
+fun EdgeSentinelNavHost(
+    pendingAlertId: Long? = null,
+    onDeepLinkConsumed: () -> Unit = {},
+    onboardingViewModel: OnboardingViewModel = hiltViewModel()
+) {
+    val isOnboardingComplete by onboardingViewModel.isOnboardingComplete.collectAsStateWithLifecycle()
+
+    // Wait for DataStore to resolve onboarding status before mounting NavHost
+    if (isOnboardingComplete == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BackgroundPrimary)
+        )
+        return
+    }
+
+    val initialStartDestination = remember {
+        if (isOnboardingComplete == true) Routes.DASHBOARD else Routes.ONBOARDING
+    }
     val navController = rememberNavController()
 
-    // Navigate to alert detail if launched from notification deep link
-    androidx.compose.runtime.LaunchedEffect(initialAlertId) {
-        if (initialAlertId != null && initialAlertId > 0) {
-            // Small delay to let NavHost initialize
-            kotlinx.coroutines.delay(300)
-            navController.navigate(Routes.alertDetail(initialAlertId)) {
+    // Navigate to alert detail reactively when launched or resumed from a notification deep link
+    LaunchedEffect(pendingAlertId, isOnboardingComplete) {
+        val alertId = pendingAlertId
+        if (alertId != null && alertId > 0L && isOnboardingComplete == true) {
+            navController.navigate(Routes.alertDetail(alertId)) {
                 launchSingleTop = true
             }
+            onDeepLinkConsumed()
         }
     }
+
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = navBackStackEntry?.destination
 
-    // Hide bottom bar on onboarding, about, baseline, and detail screens
-    val showBottomBar = currentDestination?.route?.let { route ->
-        route != Routes.ONBOARDING &&
-        route != Routes.ABOUT &&
-        route != Routes.ALERT_DETAIL &&
-        route != Routes.SWEEP_MODE
-    } ?: true
+    // Show bottom bar strictly on the 4 top-level tabs; default false when route is null
+    val primaryTabRoutes = remember { BottomNavTab.entries.map { it.route }.toSet() }
+    val showBottomBar = currentDestination?.route in primaryTabRoutes
 
     Scaffold(
         bottomBar = {
@@ -149,7 +171,7 @@ fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
                             } == true,
                             onClick = {
                                 navController.navigate(tab.route) {
-                                    popUpTo(navController.graph.findStartDestination().id) {
+                                    popUpTo(Routes.DASHBOARD) {
                                         saveState = true
                                     }
                                     launchSingleTop = true
@@ -171,7 +193,7 @@ fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
     ) { innerPadding ->
         NavHost(
             navController = navController,
-            startDestination = Routes.ONBOARDING,
+            startDestination = initialStartDestination,
             modifier = Modifier.padding(innerPadding),
             enterTransition = { fadeIn() + slideInHorizontally { it / 4 } },
             exitTransition = { fadeOut() + slideOutHorizontally { -it / 4 } },
@@ -218,13 +240,15 @@ fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
 
             composable(Routes.TRAVEL) {
                 val viewModel: TravelModeViewModel = hiltViewModel()
-                val travelState by viewModel.travelState.collectAsState()
-                val checkedItems by viewModel.checkedItems.collectAsState()
-                val exportError by viewModel.exportError.collectAsState()
-                val wipeError by viewModel.wipeError.collectAsState()
-                val isWiping by viewModel.isWiping.collectAsState()
+                val travelState by viewModel.travelState.collectAsStateWithLifecycle()
+                val checkedItems by viewModel.checkedItems.collectAsStateWithLifecycle()
+                val exportError by viewModel.exportError.collectAsStateWithLifecycle()
+                val wipeError by viewModel.wipeError.collectAsStateWithLifecycle()
+                val isWiping by viewModel.isWiping.collectAsStateWithLifecycle()
+                val isExporting by viewModel.isExporting.collectAsStateWithLifecycle()
                 TravelModeScreen(
                     isWiping = isWiping,
+                    isExporting = isExporting,
                     exportError = exportError,
                     wipeError = wipeError,
                     onDismissWipeError = viewModel::acknowledgeWipeError,
@@ -309,7 +333,8 @@ fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
                     permissions = wifiPerms,
                     icon = Icons.Filled.Wifi,
                     title = "WiFi Permissions Required",
-                    rationale = "Edge Sentinel needs Location and WiFi access to scan for evil twin networks, rogue access points, and deauth attacks."
+                    rationale = "Edge Sentinel needs Location and WiFi access to scan for evil twin networks, rogue access points, and deauth attacks.",
+                    onNavigateBack = { navController.popBackStack() }
                 ) {
                     WifiScreen(
                         onBack = { navController.popBackStack() }
@@ -329,7 +354,8 @@ fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
                     permissions = blePerms,
                     icon = Icons.Filled.Bluetooth,
                     title = "Bluetooth Permissions Required",
-                    rationale = "Edge Sentinel needs Bluetooth and Location access to detect BLE trackers like AirTags, SmartTags, and Tile devices following you."
+                    rationale = "Edge Sentinel needs Bluetooth and Location access to detect BLE trackers like AirTags, SmartTags, and Tile devices following you.",
+                    onNavigateBack = { navController.popBackStack() }
                 ) {
                     BluetoothScreen(
                         onBack = { navController.popBackStack() }
@@ -356,7 +382,8 @@ fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
                     permissions = meshPerms,
                     icon = Icons.Filled.People,
                     title = "Bluetooth Permissions Required",
-                    rationale = "Mesh networking uses Bluetooth LE to discover nearby Edge Sentinel devices and share threat alerts across your team."
+                    rationale = "Mesh networking uses Bluetooth LE to discover nearby Edge Sentinel devices and share threat alerts across your team.",
+                    onNavigateBack = { navController.popBackStack() }
                 ) {
                     MeshScreen(
                         onBack = { navController.popBackStack() },
@@ -406,7 +433,8 @@ fun EdgeSentinelNavHost(initialAlertId: Long? = null) {
                     permissions = meshPerms,
                     icon = Icons.Filled.Map,
                     title = "Permissions Required",
-                    rationale = "Sweep Mode needs Bluetooth and Location to coordinate with nearby Edge Sentinel devices and triangulate suspicious towers."
+                    rationale = "Sweep Mode needs Bluetooth and Location to coordinate with nearby Edge Sentinel devices and triangulate suspicious towers.",
+                    onNavigateBack = { navController.popBackStack() }
                 ) {
                     SweepModeScreen(
                         onBack = { navController.popBackStack() }

@@ -33,6 +33,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -198,12 +199,9 @@ class BleTrackingDetector @Inject constructor(
             )
         }
 
-        // Evaluate all tracked devices for alerts
-        val allDevices = mutableListOf<com.bp22intel.edgesentinel.data.local.entity.BleDeviceEntity>()
-        // Collect current snapshot from DAO through tracker
-        deviceTracker.getAllDevices().collect { devices ->
-            allDevices.addAll(devices)
-        }
+        // Evaluate all tracked devices for alerts using a single snapshot
+        val allDevices = deviceTracker.getAllDevices().first()
+        alertManager.evaluateDevices(allDevices)
 
         // Prune old records periodically
         deviceTracker.pruneOldDevices(DEVICE_MAX_AGE_MS)

@@ -45,7 +45,7 @@ import com.bp22intel.edgesentinel.data.local.entity.TrustedNetworkEntity
         EstimatedTowerPositionEntity::class,
         com.bp22intel.edgesentinel.data.local.entity.BssidSightingEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = true
 )
 @TypeConverters(Converters::class)

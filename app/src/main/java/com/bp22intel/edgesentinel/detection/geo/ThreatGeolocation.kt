@@ -28,6 +28,8 @@ import com.bp22intel.edgesentinel.domain.model.ThreatLevel
 import com.bp22intel.edgesentinel.domain.model.ThreatType
 import com.bp22intel.edgesentinel.sensor.MotionDetector
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.*
@@ -315,20 +317,20 @@ class ThreatGeolocation @Inject constructor(
     // ── State ────────────────────────────────────────────────────────────
 
     /** Per-threat reading history for time-series techniques. */
-    private val readingHistory = mutableMapOf<String, MutableList<GeoReading>>()
+    private val readingHistory = ConcurrentHashMap<String, CopyOnWriteArrayList<GeoReading>>()
 
-    /** Simple LRU cache for tower lookups to avoid repeated DB hits. */
+    /** Simple cache for tower lookups to avoid repeated DB hits. */
     private data class TowerCacheEntry(val tower: KnownTowerEntity?, val ts: Long)
-    private val towerCache = mutableMapOf<String, TowerCacheEntry>()
+    private val towerCache = ConcurrentHashMap<String, TowerCacheEntry>()
 
     /** Particle filter for user position tracking. */
     private val particleFilter = ParticleFilter(numParticles = 200)
 
     /** Per-device Kalman filters for BLE RSSI smoothing (keyed by threat ID). */
-    private val bleKalmanFilters = mutableMapOf<String, RssiKalmanFilter>()
+    private val bleKalmanFilters = ConcurrentHashMap<String, RssiKalmanFilter>()
 
     /** Per-device Kalman filters for WiFi RSSI smoothing (keyed by threat ID). */
-    private val wifiKalmanFilters = mutableMapOf<String, RssiKalmanFilter>()
+    private val wifiKalmanFilters = ConcurrentHashMap<String, RssiKalmanFilter>()
 
     /** Heat map data — keyed by cell ID, pruned to 30-minute window. */
     private val _heatMapPoints = MutableStateFlow<Map<Long, List<HeatMapPoint>>>(emptyMap())
@@ -1323,19 +1325,23 @@ class ThreatGeolocation @Inject constructor(
         distM: Double,
         timingAdvance: Int? = null
     ) {
-        val list = readingHistory.getOrPut(threatId) { mutableListOf() }
-        list += GeoReading(userLat, userLng, rssi, System.currentTimeMillis(), distM, timingAdvance)
-        if (list.size > 60) list.removeAt(0)
+        val list = readingHistory.getOrPut(threatId) { CopyOnWriteArrayList() }
+        synchronized(list) {
+            list.add(GeoReading(userLat, userLng, rssi, System.currentTimeMillis(), distM, timingAdvance))
+            while (list.size > 60) list.removeAt(0)
+        }
     }
 
     /** Prune readings older than [READING_MAX_AGE_MS]. */
     private fun pruneReadingHistory() {
         val cutoff = System.currentTimeMillis() - READING_MAX_AGE_MS
-        val iter = readingHistory.iterator()
+        val iter = readingHistory.entries.iterator()
         while (iter.hasNext()) {
             val entry = iter.next()
-            entry.value.removeAll { it.timestamp < cutoff }
-            if (entry.value.isEmpty()) iter.remove()
+            synchronized(entry.value) {
+                entry.value.removeAll { it.timestamp < cutoff }
+                if (entry.value.isEmpty()) iter.remove()
+            }
         }
 
         // Also prune stale Kalman filters

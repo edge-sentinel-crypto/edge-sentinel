@@ -22,6 +22,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.datastore.core.DataStore
@@ -45,6 +46,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 private const val TAG = "MeshViewModel"
@@ -84,7 +86,10 @@ class MeshViewModel @Inject constructor(
     private var isScanning = false
     private var maintenanceJob: Job? = null
     private var observationSharingJob: Job? = null
-    private val discoveredPeers = mutableMapOf<String, PeerInfo>()
+    private val discoveredPeers = ConcurrentHashMap<String, PeerInfo>()
+    private val gattAttemptCooldownMs = 30_000L
+    private val lastGattAttemptByMac = ConcurrentHashMap<String, Long>()
+    private val inFlightGattMacs = ConcurrentHashMap.newKeySet<String>()
 
     /** BLE GATT server for advertising and serving cooperative observations. */
     private var bleServer: MeshBleServer? = null
@@ -323,44 +328,96 @@ class MeshViewModel @Inject constructor(
 
     /**
      * Exchange cooperative observations with a discovered Edge Sentinel peer.
-     * Connects via GATT, reads their observations, and writes ours.
+     * Throttles GATT connection attempts per MAC address, supports both API 33+
+     * and legacy characteristic read callbacks, and guarantees GATT cleanup.
      */
     @SuppressLint("MissingPermission")
     private fun exchangeObservationsWithPeer(scanResult: ScanResult) {
         if (!isCooperativeEnabled.value) return
 
         val device = scanResult.device ?: return
+        val mac = device.address ?: return
+        val now = System.currentTimeMillis()
+        val lastAttempt = lastGattAttemptByMac[mac] ?: 0L
+        if (now - lastAttempt < gattAttemptCooldownMs || !inFlightGattMacs.add(mac)) {
+            return
+        }
+        lastGattAttemptByMac[mac] = now
+
+        fun releaseGatt(gatt: BluetoothGatt?) {
+            try {
+                gatt?.close()
+            } finally {
+                inFlightGattMacs.remove(mac)
+            }
+        }
+
+        fun handleCharacteristicRead(
+            gatt: BluetoothGatt?,
+            characteristic: BluetoothGattCharacteristic?,
+            data: ByteArray?,
+            status: Int
+        ) {
+            try {
+                if (status == BluetoothGatt.GATT_SUCCESS &&
+                    characteristic?.uuid == MeshBleServer.OBSERVATION_SHARE_UUID &&
+                    data != null
+                ) {
+                    val json = String(data, Charsets.UTF_8)
+                    val observations = CooperativeObservation.listFromJson(json)
+                    observations.forEach { obs ->
+                        coopManager.onPeerObservationReceived(obs)
+                    }
+                    Log.d(TAG, "Read ${observations.size} observations from peer")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Error handling peer characteristic read: ${e.message}")
+            } finally {
+                releaseGatt(gatt)
+                viewModelScope.launch { updateUiState() }
+            }
+        }
 
         viewModelScope.launch {
             try {
-                device.connectGatt(context, false, object : BluetoothGattCallback() {
+                val gatt = device.connectGatt(context, false, object : BluetoothGattCallback() {
                     override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
                         if (newState == BluetoothGatt.STATE_CONNECTED) {
                             Log.d(TAG, "Connected to peer GATT, discovering services...")
-                            gatt?.discoverServices()
+                            if (gatt?.discoverServices() != true) {
+                                releaseGatt(gatt)
+                            }
                         } else if (newState == BluetoothGatt.STATE_DISCONNECTED) {
-                            gatt?.close()
+                            releaseGatt(gatt)
                         }
                     }
 
                     override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
                         if (status != BluetoothGatt.GATT_SUCCESS) {
-                            gatt?.close()
+                            releaseGatt(gatt)
                             return
                         }
 
                         val service = gatt?.getService(MESH_SERVICE_UUID)
                         if (service == null) {
-                            Log.d(TAG, "Peer doesn't have Edge Sentinel service")
-                            gatt?.close()
+                            Log.d(TAG, "Peer does not expose Edge Sentinel service")
+                            releaseGatt(gatt)
                             return
                         }
 
-                        // Read their observations
                         val shareChar = service.getCharacteristic(MeshBleServer.OBSERVATION_SHARE_UUID)
-                        if (shareChar != null) {
-                            gatt.readCharacteristic(shareChar)
+                        if (shareChar == null || !gatt.readCharacteristic(shareChar)) {
+                            releaseGatt(gatt)
                         }
+                    }
+
+                    override fun onCharacteristicRead(
+                        gatt: BluetoothGatt,
+                        characteristic: BluetoothGattCharacteristic,
+                        value: ByteArray,
+                        status: Int
+                    ) {
+                        handleCharacteristicRead(gatt, characteristic, value, status)
                     }
 
                     @Deprecated("Deprecated in API 33")
@@ -369,35 +426,17 @@ class MeshViewModel @Inject constructor(
                         characteristic: BluetoothGattCharacteristic?,
                         status: Int
                     ) {
-                        if (status == BluetoothGatt.GATT_SUCCESS &&
-                            characteristic?.uuid == MeshBleServer.OBSERVATION_SHARE_UUID) {
-                            val data = characteristic?.value
-                            if (data != null) {
-                                val json = String(data, Charsets.UTF_8)
-                                val observations = CooperativeObservation.listFromJson(json)
-                                observations.forEach { obs ->
-                                    coopManager.onPeerObservationReceived(obs)
-                                }
-                                Log.d(TAG, "Read ${observations.size} observations from peer")
-                            }
-
-                            // Now write our observations to them
-                            val service = gatt?.getService(MESH_SERVICE_UUID)
-                            val receiveChar = service?.getCharacteristic(
-                                MeshBleServer.OBSERVATION_RECEIVE_UUID
-                            )
-                            if (receiveChar != null) {
-                                val ourObs = bleServer?.let { /* get current */ } ?: return
-                                // Write will be handled by the GATT server callback on their end
-                            }
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                            @Suppress("DEPRECATION")
+                            handleCharacteristicRead(gatt, characteristic, characteristic?.value, status)
                         }
-
-                        // Close connection after exchange
-                        gatt?.close()
-                        viewModelScope.launch { updateUiState() }
                     }
                 })
+                if (gatt == null) {
+                    inFlightGattMacs.remove(mac)
+                }
             } catch (e: Exception) {
+                inFlightGattMacs.remove(mac)
                 Log.w(TAG, "Error exchanging with peer: ${e.message}")
             }
         }
@@ -423,6 +462,8 @@ class MeshViewModel @Inject constructor(
 
         scanner = null
         discoveredPeers.clear()
+        lastGattAttemptByMac.clear()
+        inFlightGattMacs.clear()
         coopManager.clear()
 
         _uiState.value = _uiState.value.copy(

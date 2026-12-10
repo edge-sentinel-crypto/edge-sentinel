@@ -17,6 +17,8 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.bp22intel.edgesentinel.analysis.FalsePositiveFilter
+import com.bp22intel.edgesentinel.analysis.SuppressionAction
 import com.bp22intel.edgesentinel.data.sensor.CellInfoCollector
 import com.bp22intel.edgesentinel.detection.engine.ThreatDetectionEngine
 import com.bp22intel.edgesentinel.domain.model.Alert
@@ -32,6 +34,7 @@ import com.bp22intel.edgesentinel.sensor.MotionState
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import kotlinx.coroutines.flow.first
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 @HiltWorker
@@ -45,7 +48,8 @@ class ScanWorker @AssistedInject constructor(
     private val scanRepository: ScanRepository,
     private val towerPositionTracker: com.bp22intel.edgesentinel.detection.geo.TowerPositionTracker,
     private val settingsDataStore: DataStore<Preferences>,
-    private val motionDetector: MotionDetector
+    private val motionDetector: MotionDetector,
+    private val falsePositiveFilter: FalsePositiveFilter
 ) : CoroutineWorker(appContext, workerParams) {
 
     companion object {
@@ -154,19 +158,38 @@ class ScanWorker @AssistedInject constructor(
                 val severity = ScanThreatLevels.alertSeverity(result.score, sensitivity)
 
                 if (severity == ThreatLevel.SUSPICIOUS || severity == ThreatLevel.THREAT) {
+                    val detailsObj = JSONObject()
+                    for ((key, value) in result.details) {
+                        detailsObj.put(key, value)
+                    }
                     val alert = Alert(
                         timestamp = startTime,
                         threatType = result.threatType,
                         severity = severity,
                         confidence = result.confidence,
                         summary = result.summary,
-                        detailsJson = result.details.entries.joinToString(",") {
-                            "\"${it.key}\":\"${it.value}\""
-                        }.let { "{$it}" },
+                        detailsJson = detailsObj.toString(),
                         cellId = currentCells.firstOrNull()?.id,
                         acknowledged = false
                     )
-                    alertRepository.insertAlert(alert)
+
+                    val filterResult = falsePositiveFilter.evaluate(alert)
+                    if (filterResult.action == SuppressionAction.SUPPRESS) {
+                        continue
+                    }
+
+                    val finalAlert = if (filterResult.action == SuppressionAction.REDUCE) {
+                        val reducedSeverity = when (severity) {
+                            ThreatLevel.THREAT -> ThreatLevel.SUSPICIOUS
+                            else -> ThreatLevel.CLEAR
+                        }
+                        if (reducedSeverity == ThreatLevel.CLEAR) continue
+                        alert.copy(severity = reducedSeverity)
+                    } else {
+                        alert
+                    }
+
+                    alertRepository.insertAlert(finalAlert)
                 }
             }
 

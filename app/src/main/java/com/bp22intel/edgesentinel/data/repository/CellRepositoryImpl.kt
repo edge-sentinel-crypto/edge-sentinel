@@ -27,7 +27,7 @@ class CellRepositoryImpl @Inject constructor(
 ) : CellRepository {
 
     override suspend fun insertOrUpdateCell(cell: CellTower): Unit = WipeInProgress.access {
-        cellDao.insert(cell.toEntity())
+        cellDao.upsertByIdentity(cell.toEntity())
     }
 
     override fun getAllCells(): Flow<List<CellTower>> =

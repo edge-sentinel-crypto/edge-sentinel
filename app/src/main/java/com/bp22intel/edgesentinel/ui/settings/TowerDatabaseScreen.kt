@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -63,6 +64,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,11 +78,14 @@ import com.bp22intel.edgesentinel.ui.components.SectionHeader
 import com.bp22intel.edgesentinel.ui.theme.AccentBlue
 import com.bp22intel.edgesentinel.ui.theme.BackgroundPrimary
 import com.bp22intel.edgesentinel.ui.theme.StatusClear
+import com.bp22intel.edgesentinel.ui.theme.StatusDangerous
 import com.bp22intel.edgesentinel.ui.theme.StatusElevated
 import com.bp22intel.edgesentinel.ui.theme.Surface
 import com.bp22intel.edgesentinel.ui.theme.SurfaceVariant
 import com.bp22intel.edgesentinel.ui.theme.TextPrimary
 import com.bp22intel.edgesentinel.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -89,10 +94,14 @@ fun TowerDatabaseScreen(
     onBack: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showExplainer by remember { mutableStateOf(false) }
     var advancedExpanded by remember { mutableStateOf(false) }
+    var pendingDeleteCountry by remember { mutableStateOf<CountryItemUiState?>(null) }
 
     val countries by viewModel.countries.collectAsState()
+    val installedCountryCount by viewModel.installedCountryCount.collectAsState()
+    val hasInstalledNonBaseCountries by viewModel.hasInstalledNonBaseCountries.collectAsState()
     val totalTowerCount by viewModel.totalTowerCount.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isOffline by viewModel.isOffline.collectAsState()
@@ -103,24 +112,28 @@ fun TowerDatabaseScreen(
     val apiToken by viewModel.apiToken.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val selectedIso2s by viewModel.selectedIso2s.collectAsState()
+    val isBusy = downloadingCountry != null || isLoading
 
-    // Fallback: manual CSV import via file picker
+    // Fallback: manual CSV import via file picker (open stream off main thread)
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         uri?.let { selectedUri ->
-            try {
-                context.contentResolver.openInputStream(selectedUri)?.let { inputStream ->
-                    viewModel.importFromCsv(inputStream)
-                } ?: viewModel.setError("Could not open file")
-            } catch (e: Exception) {
-                viewModel.setError("Import failed: ${e.message}")
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val inputStream = context.contentResolver.openInputStream(selectedUri)
+                    if (inputStream != null) {
+                        viewModel.importFromCsv(inputStream)
+                    } else {
+                        viewModel.setError("Could not open file")
+                    }
+                } catch (e: Exception) {
+                    viewModel.setError("Import failed: ${e.message}")
+                }
             }
         }
     }
 
-    val installedCountryCount = countries.count { it.isInstalled }
-    val hasInstalledNonBaseCountries = countries.any { it.isInstalled && !it.isBase }
     val selectedCount = selectedIso2s.size
 
     LazyColumn(
@@ -232,7 +245,7 @@ fun TowerDatabaseScreen(
         // Error message
         error?.let { msg ->
             item {
-                Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFEF4444).copy(alpha = 0.15f))) {
+                Card(colors = CardDefaults.cardColors(containerColor = StatusDangerous.copy(alpha = 0.15f))) {
                     Row(
                         modifier = Modifier.padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -240,11 +253,11 @@ fun TowerDatabaseScreen(
                         Text(
                             msg,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFEF4444),
+                            color = StatusDangerous,
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = { viewModel.clearError() }) {
-                            Text("OK", color = Color(0xFFEF4444))
+                            Text("OK", color = StatusDangerous)
                         }
                     }
                 }
@@ -544,9 +557,13 @@ fun TowerDatabaseScreen(
                         Text(
                             text = country.statusDisplay,
                             style = MaterialTheme.typography.bodySmall,
-                            fontWeight = if (country.status == CountryInstallStatus.UPDATE_AVAILABLE) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (
+                                country.status == CountryInstallStatus.UPDATE_AVAILABLE ||
+                                country.status == CountryInstallStatus.PARTIAL
+                            ) FontWeight.SemiBold else FontWeight.Normal,
                             color = when (country.status) {
                                 CountryInstallStatus.UPDATE_AVAILABLE -> StatusElevated
+                                CountryInstallStatus.PARTIAL -> StatusElevated
                                 CountryInstallStatus.INSTALLED -> StatusClear
                                 CountryInstallStatus.NOT_INSTALLED -> TextSecondary
                             }
@@ -556,14 +573,15 @@ fun TowerDatabaseScreen(
                     // Delete button for non-base installed countries
                     if (!country.isBase && country.isInstalled) {
                         IconButton(
-                            onClick = { viewModel.deleteCountry(country.iso2, country.mccs) },
-                            modifier = Modifier.size(32.dp)
+                            onClick = { pendingDeleteCountry = country },
+                            enabled = !isBusy,
+                            modifier = Modifier.size(48.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Delete,
                                 contentDescription = "Remove ${country.name}",
-                                tint = TextSecondary,
-                                modifier = Modifier.size(18.dp)
+                                tint = if (isBusy) TextSecondary.copy(alpha = 0.4f) else TextSecondary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -580,6 +598,7 @@ fun TowerDatabaseScreen(
         item {
             OutlinedButton(
                 onClick = { filePickerLauncher.launch("*/*") },
+                enabled = !isBusy,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             ) {
@@ -605,6 +624,35 @@ fun TowerDatabaseScreen(
         }
 
         item { Spacer(modifier = Modifier.height(32.dp)) }
+    }
+
+    // Country deletion confirmation dialog
+    pendingDeleteCountry?.let { countryToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteCountry = null },
+            title = { Text("Remove ${countryToDelete.name}?") },
+            text = {
+                Text(
+                    text = "This removes the downloaded cell tower database for ${countryToDelete.name}. You can re-download it later.",
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteCountry(countryToDelete.iso2, countryToDelete.mccs)
+                        pendingDeleteCountry = null
+                    }
+                ) {
+                    Text("Remove", color = StatusDangerous)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteCountry = null }) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
     }
 
     // Explainer bottom sheet

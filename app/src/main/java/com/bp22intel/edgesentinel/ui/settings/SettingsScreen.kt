@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -52,13 +53,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bp22intel.edgesentinel.domain.model.DetectionSensitivity
 import com.bp22intel.edgesentinel.ui.components.SectionHeader
 import com.bp22intel.edgesentinel.ui.theme.AccentBlue
@@ -142,12 +144,17 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp),
+                                .selectable(
+                                    selected = detectionSensitivity == sensitivity,
+                                    onClick = { viewModel.setDetectionSensitivity(sensitivity) },
+                                    role = Role.RadioButton
+                                )
+                                .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
                                 selected = detectionSensitivity == sensitivity,
-                                onClick = { viewModel.setDetectionSensitivity(sensitivity) },
+                                onClick = null,
                                 colors = RadioButtonDefaults.colors(
                                     selectedColor = AccentBlue,
                                     unselectedColor = TextSecondary
@@ -334,12 +341,17 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 2.dp),
+                                .selectable(
+                                    selected = alertRetentionDays == days,
+                                    onClick = { viewModel.setAlertRetentionDays(days) },
+                                    role = Role.RadioButton
+                                )
+                                .padding(vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             RadioButton(
                                 selected = alertRetentionDays == days,
-                                onClick = { viewModel.setAlertRetentionDays(days) },
+                                onClick = null,
                                 colors = RadioButtonDefaults.colors(
                                     selectedColor = AccentBlue,
                                     unselectedColor = TextSecondary

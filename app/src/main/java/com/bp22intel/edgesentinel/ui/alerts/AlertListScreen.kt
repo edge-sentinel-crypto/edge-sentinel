@@ -19,6 +19,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +34,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -93,6 +95,7 @@ fun AlertListScreen(
     val alerts by viewModel.alerts.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
     val selectedCategoryFilter by viewModel.selectedCategoryFilter.collectAsState()
+    val includeAcknowledged by viewModel.includeAcknowledged.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
 
     Column(
@@ -104,6 +107,7 @@ fun AlertListScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(top = 12.dp, bottom = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -128,14 +132,29 @@ fun AlertListScreen(
                     )
                 )
             }
+            FilterChip(
+                selected = includeAcknowledged,
+                onClick = { viewModel.setIncludeAcknowledged(!includeAcknowledged) },
+                label = {
+                    Text(
+                        text = "Include Acknowledged",
+                        color = if (includeAcknowledged) TextPrimary else TextSecondary
+                    )
+                },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = StatusClear.copy(alpha = 0.2f),
+                    containerColor = Surface
+                )
+            )
         }
 
-        // Category filter chips — only show Cellular and Bluetooth (the types that
+        // Category filter chips: only show Cellular and Bluetooth (the types that
         // have Alert DB records). WiFi/Network/Baseline threats live on their
         // dedicated screens and never create Alert records.
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {

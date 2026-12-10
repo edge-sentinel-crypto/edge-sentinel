@@ -11,13 +11,16 @@
 package com.bp22intel.edgesentinel
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.bp22intel.edgesentinel.service.MonitoringService
@@ -28,36 +31,15 @@ import dagger.hilt.android.AndroidEntryPoint
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
-    private val requiredPermissions: Array<String>
-        get() = buildList {
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            add(Manifest.permission.READ_PHONE_STATE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }.toTypedArray()
-
-    private val permissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { results ->
-        // Auto-start monitoring once permissions are granted
-        val locationGranted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            results[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (locationGranted && !MonitoringService.isAutoStartDisabled(this)) {
-            MonitoringService.start(this)
-        }
-    }
+    private var pendingAlertId by mutableStateOf<Long?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         enableEdgeToEdge()
 
-        // Request all required permissions on first launch
-        requestMissingPermissions()
-
-        // Auto-start monitoring if permissions already granted
+        // Auto-start monitoring if permissions are already granted
         val hasLocation = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -68,38 +50,32 @@ class MainActivity : ComponentActivity() {
         }
 
         // Check if launched from a notification deep link
-        val deepLinkAlertId = parseAlertIdFromIntent(intent)
+        pendingAlertId = parseAlertIdFromIntent(intent)
 
         setContent {
             EdgeSentinelTheme {
-                EdgeSentinelNavHost(initialAlertId = deepLinkAlertId)
+                EdgeSentinelNavHost(
+                    pendingAlertId = pendingAlertId,
+                    onDeepLinkConsumed = { pendingAlertId = null }
+                )
             }
         }
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // Handle deep link when app is already running
-        // The NavHost will pick this up via the saved state
         setIntent(intent)
+        parseAlertIdFromIntent(intent)?.let { alertId ->
+            pendingAlertId = alertId
+        }
     }
 
-    private fun parseAlertIdFromIntent(intent: android.content.Intent?): Long? {
+    private fun parseAlertIdFromIntent(intent: Intent?): Long? {
         val uri = intent?.data ?: return null
         // Expected: edgesentinel://alert_detail/{alertId}
         if (uri.scheme == "edgesentinel" && uri.host == "alert_detail") {
             return uri.lastPathSegment?.toLongOrNull()
         }
         return null
-    }
-
-    private fun requestMissingPermissions() {
-        val missing = requiredPermissions.filter {
-            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
-        }.toTypedArray()
-
-        if (missing.isNotEmpty()) {
-            permissionLauncher.launch(missing)
-        }
     }
 }

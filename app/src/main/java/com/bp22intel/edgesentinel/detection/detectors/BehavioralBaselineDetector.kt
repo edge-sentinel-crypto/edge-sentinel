@@ -15,6 +15,8 @@ import com.bp22intel.edgesentinel.domain.model.CellTower
 import com.bp22intel.edgesentinel.domain.model.Confidence
 import com.bp22intel.edgesentinel.domain.model.DetectionResult
 import com.bp22intel.edgesentinel.domain.model.ThreatType
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.math.atan2
@@ -148,6 +150,9 @@ class BehavioralBaselineDetector @Inject constructor(
         fun size(): Int = count
     }
 
+    /** Guards access-order [baselines] LRU map across concurrent scans. */
+    private val stateMutex = Mutex()
+
     /**
      * Baselines keyed by composite key: (mcc, mnc, cid) packed into Long.
      * Using [LinkedHashMap] with access-order for LRU eviction.
@@ -170,8 +175,8 @@ class BehavioralBaselineDetector @Inject constructor(
     override suspend fun analyze(
         cells: List<CellTower>,
         history: List<CellTower>
-    ): DetectionResult? {
-        if (cells.isEmpty()) return null
+    ): DetectionResult? = stateMutex.withLock {
+        if (cells.isEmpty()) return@withLock null
 
         val now = System.currentTimeMillis()
         evictStale(now)
@@ -368,7 +373,7 @@ class BehavioralBaselineDetector @Inject constructor(
             }
         }
 
-        if (totalScore <= 0.0) return null
+        if (totalScore <= 0.0) return@withLock null
 
         val confidence = when {
             totalScore >= 5.0 -> Confidence.HIGH
@@ -376,7 +381,7 @@ class BehavioralBaselineDetector @Inject constructor(
             else -> Confidence.LOW
         }
 
-        return DetectionResult(
+        DetectionResult(
             threatType = type,
             score = totalScore,
             confidence = confidence,

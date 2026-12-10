@@ -30,10 +30,12 @@ import com.bp22intel.edgesentinel.domain.repository.AlertRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -67,16 +69,12 @@ class ThreatMapViewModel @Inject constructor(
      */
     val estimatedTowerPositions: StateFlow<List<EstimatedTowerPositionEntity>> =
         towerPositionTracker.observeAllPositions()
-            .let { flow ->
-                val state = MutableStateFlow<List<EstimatedTowerPositionEntity>>(emptyList())
-                viewModelScope.launch {
-                    flow.collectLatest { positions -> state.value = positions }
-                }
-                state.asStateFlow()
-            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _userLocation = MutableStateFlow(Pair(0.0, 0.0))
     val userLocation: StateFlow<Pair<Double, Double>> = _userLocation.asStateFlow()
+
+    private val _refreshNonce = MutableStateFlow(0L)
 
     private val _isLocationEnabled = MutableStateFlow(false)
     val isLocationEnabled: StateFlow<Boolean> = _isLocationEnabled.asStateFlow()
@@ -147,8 +145,9 @@ class ThreatMapViewModel @Inject constructor(
         viewModelScope.launch {
             combine(
                 alertRepository.getRecentAlerts(MAX_ALERTS_FOR_MAP),
-                _userLocation
-            ) { alerts, location ->
+                _userLocation,
+                _refreshNonce
+            ) { alerts, location, _ ->
                 Pair(alerts, location)
             }.collectLatest { (alerts, location) ->
                 try {
@@ -171,9 +170,7 @@ class ThreatMapViewModel @Inject constructor(
     }
 
     fun refreshThreats() {
-        // Trigger a refresh by re-emitting current location
-        val current = _userLocation.value
-        _userLocation.value = current
+        _refreshNonce.value = _refreshNonce.value + 1L
     }
 
     private fun hasLocationPermission(): Boolean {

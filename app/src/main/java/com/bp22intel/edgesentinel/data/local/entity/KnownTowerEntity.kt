@@ -15,9 +15,13 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "known_towers", indices = [
-    Index(value = ["mcc", "mnc", "lac", "cid"], unique = true)
-])
+@Entity(
+    tableName = "known_towers",
+    indices = [
+        Index(name = "index_known_towers_mcc_mnc_lac_cid", value = ["mcc", "mnc", "lac", "cid"], unique = true),
+        Index(name = "index_known_towers_mcc_updated", value = ["mcc", "updated"])
+    ]
+)
 data class KnownTowerEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     @ColumnInfo(name = "mcc") val mcc: Int,           // Mobile Country Code

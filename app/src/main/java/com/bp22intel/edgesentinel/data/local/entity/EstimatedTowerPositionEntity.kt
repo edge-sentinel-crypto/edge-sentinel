@@ -12,6 +12,7 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
@@ -23,7 +24,13 @@ import androidx.room.PrimaryKey
  * - 5 readings: trilateration possible, ~200m
  * - 20+ readings: full NLS + particle filter convergence, ~50-100m
  */
-@Entity(tableName = "estimated_tower_positions")
+@Entity(
+    tableName = "estimated_tower_positions",
+    indices = [
+        Index(name = "index_estimated_tower_positions_mcc_mnc_lac_cid", value = ["mcc", "mnc", "lac", "cid"]),
+        Index(name = "index_estimated_tower_positions_last_updated", value = ["last_updated"])
+    ]
+)
 data class EstimatedTowerPositionEntity(
     /** Composite key: "mcc_mnc_lac_cid" */
     @PrimaryKey

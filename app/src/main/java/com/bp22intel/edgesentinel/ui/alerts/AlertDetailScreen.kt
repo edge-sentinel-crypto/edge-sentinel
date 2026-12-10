@@ -68,6 +68,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -420,31 +421,35 @@ private fun AnalysisCard(analysis: AlertAnalysis) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TowerDetailsCard(detailsJson: String) {
-    val details = try { JSONObject(detailsJson) } catch (_: Exception) { return }
-    if (details.length() == 0) return
+    val chips = remember(detailsJson) {
+        val details = try { JSONObject(detailsJson) } catch (_: Exception) { null }
+            ?: return@remember emptyList<Pair<String, String>>()
+        if (details.length() == 0) return@remember emptyList<Pair<String, String>>()
 
-    val chips = mutableListOf<Pair<String, String>>()
+        val parsed = mutableListOf<Pair<String, String>>()
 
-    if (details.has("cellId")) chips.add("CID" to details.optString("cellId", ""))
-    if (details.has("lac")) chips.add("LAC" to details.optString("lac", ""))
-    if (details.has("mcc") && details.has("mnc")) {
-        chips.add("MCC/MNC" to "${details.optInt("mcc")}/${details.optInt("mnc")}")
+        if (details.has("cellId")) parsed.add("CID" to details.optString("cellId", ""))
+        if (details.has("lac")) parsed.add("LAC" to details.optString("lac", ""))
+        if (details.has("mcc") && details.has("mnc")) {
+            parsed.add("MCC/MNC" to "${details.optInt("mcc")}/${details.optInt("mnc")}")
+        }
+        if (details.has("signalStrength")) {
+            val sig = details.optInt("signalStrength", 0)
+            if (sig != 0) parsed.add("Signal" to "$sig dBm")
+        }
+        if (details.has("networkType")) parsed.add("Network" to details.optString("networkType", ""))
+        if (details.has("nearbyTowerCount")) {
+            parsed.add("Nearby Towers" to "${details.optInt("nearbyTowerCount")}")
+        }
+        if (details.has("ssid")) parsed.add("SSID" to details.optString("ssid", ""))
+        if (details.has("bssid")) parsed.add("BSSID" to details.optString("bssid", ""))
+        if (details.has("fromNetwork") && details.has("toNetwork")) {
+            parsed.add("Downgrade" to "${details.optString("fromNetwork")} → ${details.optString("toNetwork")}")
+        }
+        if (details.has("cipher")) parsed.add("Cipher" to details.optString("cipher", ""))
+        if (details.has("previousCipher")) parsed.add("Previous Cipher" to details.optString("previousCipher", ""))
+        parsed
     }
-    if (details.has("signalStrength")) {
-        val sig = details.optInt("signalStrength", 0)
-        if (sig != 0) chips.add("Signal" to "$sig dBm")
-    }
-    if (details.has("networkType")) chips.add("Network" to details.optString("networkType", ""))
-    if (details.has("nearbyTowerCount")) {
-        chips.add("Nearby Towers" to "${details.optInt("nearbyTowerCount")}")
-    }
-    if (details.has("ssid")) chips.add("SSID" to details.optString("ssid", ""))
-    if (details.has("bssid")) chips.add("BSSID" to details.optString("bssid", ""))
-    if (details.has("fromNetwork") && details.has("toNetwork")) {
-        chips.add("Downgrade" to "${details.optString("fromNetwork")} → ${details.optString("toNetwork")}")
-    }
-    if (details.has("cipher")) chips.add("Cipher" to details.optString("cipher", ""))
-    if (details.has("previousCipher")) chips.add("Previous Cipher" to details.optString("previousCipher", ""))
 
     if (chips.isEmpty()) return
 
@@ -471,17 +476,20 @@ private fun TowerDetailsCard(detailsJson: String) {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 chips.forEach { (label, value) ->
-                    SuggestionChip(
-                        onClick = {},
-                        label = {
-                            Text(
-                                text = "$label: $value",
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1
-                            )
-                        },
+                    androidx.compose.material3.Surface(
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
+                        color = SurfaceVariant,
                         modifier = Modifier.heightIn(min = 28.dp)
-                    )
+                    ) {
+                        Text(
+                            text = "$label: $value",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
         }

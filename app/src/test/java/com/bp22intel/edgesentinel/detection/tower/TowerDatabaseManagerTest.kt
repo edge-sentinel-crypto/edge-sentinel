@@ -96,7 +96,8 @@ class TowerDatabaseManagerTest {
 
         val oldUsTower = KnownTowerEntity(
             mcc = 310, mnc = 260, lac = 1001, cid = 1111,
-            latitude = 40.71, longitude = -74.00, range = 1000, radio = "LTE", samples = 20
+            latitude = 40.71, longitude = -74.00, range = 1000, radio = "LTE", samples = 20,
+            updated = 1000L
         )
         fakeDao.insertTowers(listOf(oldUsTower))
         assertEquals(1, fakeDao.getTowerCount())
@@ -116,13 +117,14 @@ class TowerDatabaseManagerTest {
         // When
         manager.autoImportBundledData()
 
-        // Then: Old US tower was deleted, new US and CA towers were imported, version updated to 3
+        // Then: Old US tower was swept after import, new US and CA towers were imported, version updated
         assertEquals(2, fakeDao.getTowerCount())
         assertNull(fakeDao.findTower(310, 260, 1001, 1111))
         assertNotNull(fakeDao.findTower(310, 260, 1001, 2222))
         assertNotNull(fakeDao.findTower(302, 720, 2001, 3333))
         assertEquals(TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION, manager.getStoredBundledVersion())
-        assertEquals(TowerDatabaseManager.BUNDLED_MCCS, fakeDao.deleteTowersByCountriesCalledWith)
+        assertEquals(TowerDatabaseManager.BUNDLED_MCCS, fakeDao.deleteStaleTowersCalledWith)
+        assertNull(fakeDao.deleteTowersByCountriesCalledWith)
     }
 
     @Test
@@ -133,19 +135,23 @@ class TowerDatabaseManagerTest {
 
         val oldUsTower = KnownTowerEntity(
             mcc = 310, mnc = 260, lac = 1001, cid = 1111,
-            latitude = 40.71, longitude = -74.00, range = 1000, radio = "LTE", samples = 20
+            latitude = 40.71, longitude = -74.00, range = 1000, radio = "LTE", samples = 20,
+            updated = 1000L
         )
         val oldCanadaTower = KnownTowerEntity(
             mcc = 302, mnc = 720, lac = 2001, cid = 3001,
-            latitude = 43.65, longitude = -79.38, range = 1200, radio = "LTE", samples = 35
+            latitude = 43.65, longitude = -79.38, range = 1200, radio = "LTE", samples = 35,
+            updated = 1000L
         )
         val ukTower = KnownTowerEntity(
             mcc = 234, mnc = 15, lac = 3001, cid = 4001,
-            latitude = 51.50, longitude = -0.12, range = 1500, radio = "LTE", samples = 40
+            latitude = 51.50, longitude = -0.12, range = 1500, radio = "LTE", samples = 40,
+            updated = 1000L
         )
         val germanyTower = KnownTowerEntity(
             mcc = 262, mnc = 1, lac = 4001, cid = 5001,
-            latitude = 52.52, longitude = 13.40, range = 1100, radio = "LTE", samples = 18
+            latitude = 52.52, longitude = 13.40, range = 1100, radio = "LTE", samples = 18,
+            updated = 1000L
         )
         fakeDao.insertTowers(listOf(oldUsTower, oldCanadaTower, ukTower, germanyTower))
         assertEquals(4, fakeDao.getTowerCount())
@@ -165,7 +171,7 @@ class TowerDatabaseManagerTest {
         // When
         manager.autoImportBundledData()
 
-        // Then: Old US (310) and old CA (302) were deleted, new US and CA were imported, UK and Germany survived!
+        // Then: Old US (310) and old CA (302) were swept, new US and CA were imported, UK and Germany survived
         assertEquals(4, fakeDao.getTowerCount())
         assertNull("Old US tower must be removed", fakeDao.findTower(310, 260, 1001, 1111))
         assertNotNull("New US tower must be present", fakeDao.findTower(310, 410, 1001, 9999))
@@ -173,7 +179,8 @@ class TowerDatabaseManagerTest {
         assertNotNull("New Canada tower must be present", fakeDao.findTower(302, 720, 2001, 8888))
         assertNotNull("UK tower must survive", fakeDao.findTower(234, 15, 3001, 4001))
         assertNotNull("Germany tower must survive", fakeDao.findTower(262, 1, 4001, 5001))
-        assertEquals(TowerDatabaseManager.BUNDLED_MCCS, fakeDao.deleteTowersByCountriesCalledWith)
+        assertEquals(TowerDatabaseManager.BUNDLED_MCCS, fakeDao.deleteStaleTowersCalledWith)
+        assertNull(fakeDao.deleteTowersByCountriesCalledWith)
         assertEquals(TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION, manager.getStoredBundledVersion())
     }
 
@@ -185,11 +192,13 @@ class TowerDatabaseManagerTest {
 
         val oldUsTower = KnownTowerEntity(
             mcc = 310, mnc = 260, lac = 1001, cid = 1111,
-            latitude = 40.71, longitude = -74.00, range = 1000, radio = "LTE", samples = 20
+            latitude = 40.71, longitude = -74.00, range = 1000, radio = "LTE", samples = 20,
+            updated = 1000L
         )
         val foreignTower = KnownTowerEntity(
             mcc = 262, mnc = 1, lac = 2001, cid = 3001,
-            latitude = 52.52, longitude = 13.40, range = 1200, radio = "LTE", samples = 35
+            latitude = 52.52, longitude = 13.40, range = 1200, radio = "LTE", samples = 35,
+            updated = 1000L
         )
         fakeDao.insertTowers(listOf(oldUsTower, foreignTower))
         assertEquals(2, fakeDao.getTowerCount())
@@ -425,6 +434,7 @@ class TowerDatabaseManagerTest {
     class FakeKnownTowerDao : KnownTowerDao {
         val towers = mutableListOf<KnownTowerEntity>()
         var deleteTowersByCountriesCalledWith: List<Int>? = null
+        var deleteStaleTowersCalledWith: List<Int>? = null
 
         override suspend fun findTower(mcc: Int, mnc: Int, lac: Int, cid: Int): KnownTowerEntity? {
             return towers.find { it.mcc == mcc && it.mnc == mnc && it.lac == lac && it.cid == cid }
@@ -458,15 +468,34 @@ class TowerDatabaseManagerTest {
             towers.removeAll { it.mcc in mccs }
         }
 
+        override suspend fun deleteStaleTowers(mccs: List<Int>, importTimestamp: Long): Int {
+            deleteStaleTowersCalledWith = mccs
+            val before = towers.size
+            towers.removeAll { it.mcc in mccs && it.updated < importTimestamp }
+            return before - towers.size
+        }
+
         override suspend fun getInstalledCountries(): List<Int> = towers.map { it.mcc }.distinct().sorted()
+
+        override suspend fun getTowerCountsByCountry(): List<com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount> {
+            return towers.groupBy { it.mcc }
+                .entries
+                .sortedBy { it.key }
+                .map { (mcc, list) ->
+                    com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount(mcc = mcc, towerCount = list.size)
+                }
+        }
 
         override suspend fun findTowersInArea(
             minLat: Double,
             maxLat: Double,
             minLng: Double,
-            maxLng: Double
+            maxLng: Double,
+            limit: Int
         ): List<KnownTowerEntity> {
             return towers.filter { it.latitude in minLat..maxLat && it.longitude in minLng..maxLng }
+                .sortedByDescending { it.samples }
+                .take(limit)
         }
     }
 }

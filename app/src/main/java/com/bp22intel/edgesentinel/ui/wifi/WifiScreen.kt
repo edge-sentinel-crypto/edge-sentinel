@@ -25,7 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -54,7 +54,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,6 +73,7 @@ import com.bp22intel.edgesentinel.domain.model.WifiThreatType
 import com.bp22intel.edgesentinel.ui.theme.AccentCyan
 import com.bp22intel.edgesentinel.ui.theme.BackgroundPrimary
 import com.bp22intel.edgesentinel.ui.theme.StatusClear
+import com.bp22intel.edgesentinel.ui.theme.StatusDangerous
 import com.bp22intel.edgesentinel.ui.theme.StatusSuspicious
 import com.bp22intel.edgesentinel.ui.theme.StatusThreat
 import com.bp22intel.edgesentinel.ui.theme.Surface
@@ -85,6 +88,7 @@ fun WifiScreen(
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
+    var dismissedError by remember(uiState.error) { mutableStateOf(false) }
 
     // Show trust confirmation as snackbar
     LaunchedEffect(uiState.ssidTrustConfirmation) {
@@ -120,6 +124,41 @@ fun WifiScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+        // Error banner when a WiFi scan fails
+        val currentError = uiState.error
+        if (currentError != null && !dismissedError) {
+            item(key = "wifi_error_banner") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = StatusDangerous.copy(alpha = 0.15f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = StatusDangerous,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = currentError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StatusDangerous,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { dismissedError = true }) {
+                            Text("Dismiss", color = StatusDangerous)
+                        }
+                    }
+                }
+            }
+        }
+
         // WiFi connection status + security assessment
         item { ConnectionStatusCard(uiState) }
 
@@ -138,7 +177,10 @@ fun WifiScreen(
                     modifier = Modifier.padding(top = 4.dp)
                 )
             }
-            items(evilTwinThreats, key = { "et_${it.details["ssid"]}" }) { threat ->
+            itemsIndexed(
+                evilTwinThreats,
+                key = { index, threat -> "et_${index}_${threat.details["ssid"].orEmpty()}_${threat.details["bssid"].orEmpty()}" }
+            ) { _, threat ->
                 val ssid = threat.details["ssid"] ?: ""
                 val isTrusted = viewModel.isSsidTrusted(ssid)
                 EvilTwinCard(
@@ -161,7 +203,10 @@ fun WifiScreen(
                     modifier = Modifier.padding(top = 4.dp)
                 )
             }
-            items(otherThreats, key = { "${it.threatType}_${it.details.hashCode()}" }) { threat ->
+            itemsIndexed(
+                otherThreats,
+                key = { index, threat -> "other_${index}_${threat.threatType.name}_${threat.summary.hashCode()}" }
+            ) { _, threat ->
                 ThreatAlertCard(threat)
             }
         }
@@ -182,7 +227,10 @@ fun WifiScreen(
                 )
             }
             val sortedAps = uiState.accessPoints.sortedByDescending { it.signalStrength }
-            items(sortedAps, key = { it.bssid }) { ap ->
+            itemsIndexed(
+                sortedAps,
+                key = { index, ap -> "ap_${index}_${ap.bssid}" }
+            ) { _, ap ->
                 val isTrusted = viewModel.isNetworkTrusted(ap.bssid)
                 AccessPointCard(
                     ap = ap,

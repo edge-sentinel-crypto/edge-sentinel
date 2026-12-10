@@ -35,8 +35,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Close
@@ -67,10 +69,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.ActivityCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bp22intel.edgesentinel.data.local.entity.KnownTowerEntity
 import com.bp22intel.edgesentinel.domain.model.CellTower
-import com.bp22intel.edgesentinel.ui.map.EDGE_SENTINEL_USER_AGENT
 import com.bp22intel.edgesentinel.ui.map.applyEdgeSentinelMapStyle
+import com.bp22intel.edgesentinel.ui.map.ensureOsmdroidConfigured
+import com.bp22intel.edgesentinel.ui.map.isValidCoordinate
 import com.bp22intel.edgesentinel.ui.theme.AccentBlue
 import com.bp22intel.edgesentinel.ui.theme.BackgroundPrimary
 import com.bp22intel.edgesentinel.ui.theme.StatusClear
@@ -78,9 +84,9 @@ import com.bp22intel.edgesentinel.ui.theme.StatusDangerous
 import com.bp22intel.edgesentinel.ui.theme.Surface
 import com.bp22intel.edgesentinel.ui.theme.TextPrimary
 import com.bp22intel.edgesentinel.ui.theme.TextSecondary
-import org.osmdroid.config.Configuration
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
@@ -208,6 +214,7 @@ fun TowerLocationSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = 24.dp)
         ) {
             // Header
@@ -344,18 +351,16 @@ fun TowerLocationSheet(
 
             // OSM attribution
             Text(
-                text = "© OpenStreetMap contributors · © CARTO",
+                text = "© OpenStreetMap contributors",
                 style = MaterialTheme.typography.labelSmall,
-                color = TextSecondary.copy(alpha = 0.5f),
+                color = TextSecondary.copy(alpha = 0.7f),
                 modifier = Modifier.padding(start = 20.dp, top = 4.dp)
             )
         }
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────
-//  Map composable (osmdroid AndroidView)
-// ──────────────────────────────────────────────────────────────────────
+// Map composable (osmdroid AndroidView)
 
 @Composable
 private fun TowerMapView(
@@ -369,30 +374,33 @@ private fun TowerMapView(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-
-    // Init osmdroid config once
-    LaunchedEffect(Unit) {
-        Configuration.getInstance().load(
-            context,
-            context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE)
-        )
-        Configuration.getInstance().userAgentValue = EDGE_SENTINEL_USER_AGENT
-    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasCenteredOnTower by remember { mutableStateOf(false) }
+    var hasCenteredOnUserFix by remember { mutableStateOf(false) }
 
     val mapView = remember {
+        ensureOsmdroidConfigured(context)
         MapView(context).apply {
             applyEdgeSentinelMapStyle()
             setMultiTouchControls(true)
-            setBuiltInZoomControls(false)
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             setBackgroundColor(0xFF1a1a2e.toInt())
             minZoomLevel = 3.0
             maxZoomLevel = 19.0
         }
     }
 
-    // Update overlays whenever positions change
+    // Update overlays whenever positions change without hijacking camera after initial fix
     LaunchedEffect(towerLat, towerLon, userLat, userLon, hasUserLocation) {
         mapView.overlays.clear()
+
+        val validTower = isValidCoordinate(towerLat, towerLon)
+        val validUser = hasUserLocation && isValidCoordinate(userLat, userLon)
+
+        if (!validTower) {
+            mapView.invalidate()
+            return@LaunchedEffect
+        }
 
         val towerPoint = GeoPoint(towerLat, towerLon)
 
@@ -409,10 +417,10 @@ private fun TowerMapView(
         }
         mapView.overlays.add(towerMarker)
 
-        if (hasUserLocation) {
+        if (validUser) {
             val userPoint = GeoPoint(userLat, userLon)
 
-            // User marker (blue dot — matching existing ThreatMapView style)
+            // User marker (blue dot matching ThreatMapView style)
             val userMarker = Marker(mapView).apply {
                 position = userPoint
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -424,7 +432,7 @@ private fun TowerMapView(
             }
             mapView.overlays.add(userMarker)
 
-            // Dashed line connecting user → tower
+            // Dashed line connecting user to tower
             val line = Polyline(mapView).apply {
                 addPoint(userPoint)
                 addPoint(towerPoint)
@@ -438,18 +446,23 @@ private fun TowerMapView(
             }
             mapView.overlays.add(line)
 
-            // Fit both points in view
-            val bbox = BoundingBox.fromGeoPoints(listOf(towerPoint, userPoint))
-            mapView.post {
-                try {
-                    mapView.zoomToBoundingBox(bbox.increaseByScale(1.5f), true)
-                } catch (_: Exception) {
-                    mapView.controller.setZoom(14.0)
-                    mapView.controller.setCenter(towerPoint)
+            // Auto-fit both points only on the first valid user fix
+            if (!hasCenteredOnUserFix) {
+                hasCenteredOnUserFix = true
+                hasCenteredOnTower = true
+                val bbox = BoundingBox.fromGeoPoints(listOf(towerPoint, userPoint))
+                mapView.post {
+                    try {
+                        mapView.zoomToBoundingBox(bbox.increaseByScale(1.5f), true)
+                    } catch (_: Exception) {
+                        mapView.controller.setZoom(14.0)
+                        mapView.controller.setCenter(towerPoint)
+                    }
                 }
             }
-        } else {
-            // Only tower — center on it
+        } else if (!hasCenteredOnTower) {
+            // Only tower available: center once on initial display
+            hasCenteredOnTower = true
             mapView.controller.setZoom(15.0)
             mapView.controller.setCenter(towerPoint)
         }
@@ -457,9 +470,21 @@ private fun TowerMapView(
         mapView.invalidate()
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner, mapView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         mapView.onResume()
-        onDispose { mapView.onPause() }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mapView.onPause()
+            mapView.onDetach()
+        }
     }
 
     AndroidView(

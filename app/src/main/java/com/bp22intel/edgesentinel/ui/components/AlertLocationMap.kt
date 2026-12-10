@@ -52,16 +52,19 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.bp22intel.edgesentinel.ui.map.EDGE_SENTINEL_USER_AGENT
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bp22intel.edgesentinel.ui.map.applyEdgeSentinelMapStyle
+import com.bp22intel.edgesentinel.ui.map.ensureOsmdroidConfigured
 import com.bp22intel.edgesentinel.ui.theme.AccentBlue
 import com.bp22intel.edgesentinel.ui.theme.StatusClear
 import com.bp22intel.edgesentinel.ui.theme.StatusSuspicious
 import com.bp22intel.edgesentinel.ui.theme.Surface
 import com.bp22intel.edgesentinel.ui.theme.TextPrimary
 import com.bp22intel.edgesentinel.ui.theme.TextSecondary
-import org.osmdroid.config.Configuration
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
@@ -95,12 +98,14 @@ fun AlertLocationMap(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val mapView = remember {
+        ensureOsmdroidConfigured(context)
         MapView(context).apply {
             applyEdgeSentinelMapStyle()
             setMultiTouchControls(true)
-            setBuiltInZoomControls(false)
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             setBackgroundColor(0xFF1a1a2e.toInt())
             minZoomLevel = 5.0
             maxZoomLevel = 19.0
@@ -111,6 +116,11 @@ fun AlertLocationMap(
     val threatMarker = remember { Marker(mapView) }
     val accuracyCircle = remember { Polygon(mapView) }
     val userMarker = remember { Marker(mapView) }
+
+    // Managed animation handler so loops can be cancelled on new coordinates or dispose
+    val animationHandler = remember { Handler(Looper.getMainLooper()) }
+    var activeAnimator by remember { mutableStateOf<Runnable?>(null) }
+    var isDisposed by remember { mutableStateOf(false) }
 
     // Track previous values for smooth animation
     var prevLat by remember { mutableDoubleStateOf(latitude) }
@@ -124,14 +134,6 @@ fun AlertLocationMap(
         animationSpec = tween(durationMillis = 800),
         label = "confidence"
     )
-
-    LaunchedEffect(Unit) {
-        Configuration.getInstance().load(
-            context,
-            context.getSharedPreferences("osmdroid", android.content.Context.MODE_PRIVATE)
-        )
-        Configuration.getInstance().userAgentValue = EDGE_SENTINEL_USER_AGENT
-    }
 
     // Initialize map overlays once
     LaunchedEffect(Unit) {
@@ -196,8 +198,11 @@ fun AlertLocationMap(
             prevAccuracy = accuracyM
             isInitialized = true
         } else {
-            // Smooth animation to new position over 1 second
-            animateMapUpdate(
+            // Cancel any in-flight animation before starting the next update
+            activeAnimator?.let { animationHandler.removeCallbacks(it) }
+            activeAnimator = animateMapUpdate(
+                handler = animationHandler,
+                isCancelled = { isDisposed },
                 mapView = mapView,
                 marker = threatMarker,
                 circle = accuracyCircle,
@@ -231,9 +236,26 @@ fun AlertLocationMap(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner, mapView) {
+        isDisposed = false
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         mapView.onResume()
-        onDispose { mapView.onPause() }
+        onDispose {
+            isDisposed = true
+            activeAnimator?.let { animationHandler.removeCallbacks(it) }
+            activeAnimator = null
+            animationHandler.removeCallbacksAndMessages(null)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mapView.onPause()
+            mapView.onDetach()
+        }
     }
 
     // Distance label
@@ -363,9 +385,9 @@ fun AlertLocationMap(
 
                 // OSM attribution
                 Text(
-                    text = "© OpenStreetMap · © CARTO",
+                    text = "© OpenStreetMap contributors",
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary.copy(alpha = 0.5f),
+                    color = TextSecondary.copy(alpha = 0.7f),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .padding(4.dp)
@@ -375,13 +397,15 @@ fun AlertLocationMap(
     }
 }
 
-// ── Animation helpers ────────────────────────────────────────────────────
+// Animation helpers
 
 /**
  * Smoothly animate the marker and accuracy circle from one position to another.
- * Uses a Handler to post animation frames on the main thread.
+ * Uses a caller-owned Handler so the loop can be cancelled on dispose or new updates.
  */
 private fun animateMapUpdate(
+    handler: Handler,
+    isCancelled: () -> Boolean,
     mapView: MapView,
     marker: Marker,
     circle: Polygon,
@@ -393,13 +417,14 @@ private fun animateMapUpdate(
     toAccuracy: Double,
     label: String,
     durationMs: Long = 1000L
-) {
-    val handler = Handler(Looper.getMainLooper())
+): Runnable {
     val startTime = System.currentTimeMillis()
     val frameIntervalMs = 16L // ~60 fps
 
     val animator = object : Runnable {
         override fun run() {
+            if (isCancelled() || !mapView.isAttachedToWindow) return
+
             val elapsed = System.currentTimeMillis() - startTime
             val rawProgress = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)
             // Ease-out cubic for smooth deceleration
@@ -416,12 +441,13 @@ private fun animateMapUpdate(
             circle.title = "Estimated accuracy: ${currentAccuracy.toInt()}m"
             mapView.invalidate()
 
-            if (rawProgress < 1f) {
+            if (rawProgress < 1f && !isCancelled()) {
                 handler.postDelayed(this, frameIntervalMs)
             }
         }
     }
     handler.post(animator)
+    return animator
 }
 
 private fun computeZoomLevel(accuracyM: Double): Double = when {

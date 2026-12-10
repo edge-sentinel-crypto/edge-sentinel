@@ -12,6 +12,7 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
@@ -21,7 +22,16 @@ import androidx.room.PrimaryKey
  * context (tower identity, location, signal) to let [FalsePositiveFilter]
  * generalise: "alerts of this type at this tower are usually false positives."
  */
-@Entity(tableName = "alert_feedback")
+@Entity(
+    tableName = "alert_feedback",
+    indices = [
+        Index(name = "index_alert_feedback_alert_id", value = ["alert_id"]),
+        Index(name = "index_alert_feedback_threat_type_cell_id_feedback", value = ["threat_type", "cell_id", "feedback"]),
+        Index(name = "index_alert_feedback_threat_type_bssid_feedback", value = ["threat_type", "bssid", "feedback"]),
+        Index(name = "index_alert_feedback_threat_type_ssid_feedback", value = ["threat_type", "ssid", "feedback"]),
+        Index(name = "index_alert_feedback_mcc_mnc_lac_cell_id", value = ["mcc", "mnc", "lac", "cell_id"])
+    ]
+)
 data class AlertFeedbackEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

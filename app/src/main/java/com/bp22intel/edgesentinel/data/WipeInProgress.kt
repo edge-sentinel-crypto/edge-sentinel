@@ -43,12 +43,11 @@ object WipeInProgress {
 
     /**
      * Lifts the gate and restores the original uncaught exception handler.
-     * Called if restart fails or returns, or in test resets.
+     * Does not zero [inFlight] so active [access] blocks balance their own decrements.
      */
     @Synchronized
     fun abort() {
         active = false
-        inFlight.set(0)
         restoreUncaughtHandler()
     }
 
@@ -107,9 +106,11 @@ object WipeInProgress {
         }
     }
 
-    /** Test-only reset. Restores the handler and clears the gate. */
+    /** Test-only reset. Restores the handler, clears the gate, and resets inFlight when idle. */
+    @Synchronized
     fun resetForTests() {
         abort()
+        inFlight.set(0)
     }
 
     /** Runs [block] as a counted database access, or throws when the gate is set. */

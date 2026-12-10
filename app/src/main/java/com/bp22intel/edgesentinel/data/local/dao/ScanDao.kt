@@ -24,4 +24,7 @@ interface ScanDao {
 
     @Query("SELECT * FROM scans ORDER BY timestamp DESC LIMIT :limit")
     fun getRecent(limit: Int): Flow<List<ScanEntity>>
+
+    @Query("DELETE FROM scans WHERE timestamp < :before")
+    suspend fun deleteBefore(before: Long)
 }

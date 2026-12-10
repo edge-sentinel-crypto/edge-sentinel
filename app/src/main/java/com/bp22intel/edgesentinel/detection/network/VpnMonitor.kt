@@ -133,11 +133,10 @@ class VpnMonitor @Inject constructor(
 
         val vpnActive = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
-        // Bypass/leak detection: check if there are non-VPN networks carrying internet
-        // while VPN is supposed to be active
-        val bypassLeak = if (vpnActive) {
-            checkForVpnBypass()
-        } else false
+        // Bypass/leak detection: inspect all active networks independently of whether
+        // the current activeNetwork has TRANSPORT_VPN, so split-tunnel or non-VPN
+        // active-route bypasses are detected when a VPN interface is present.
+        val bypassLeak = checkForVpnBypass()
 
         val uptimeMs = if (vpnActive) {
             vpnConnectedSince?.let { now - it } ?: 0L

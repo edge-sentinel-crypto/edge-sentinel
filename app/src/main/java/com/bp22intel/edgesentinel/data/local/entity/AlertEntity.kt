@@ -12,9 +12,18 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "alerts")
+@Entity(
+    tableName = "alerts",
+    indices = [
+        Index(name = "index_alerts_timestamp", value = ["timestamp"]),
+        Index(name = "index_alerts_acknowledged_timestamp", value = ["acknowledged", "timestamp"]),
+        Index(name = "index_alerts_cell_id", value = ["cell_id"]),
+        Index(name = "index_alerts_severity_timestamp", value = ["severity", "timestamp"])
+    ]
+)
 data class AlertEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ~ Explicit network security policy:
+  ~ - Disable cleartext HTTP traffic by default and trust system CAs only.
+  ~ - Allow cleartext HTTP exclusively for the three standard connectivity-check
+  ~   endpoints used by CaptivePortalDetector.kt.
+  -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">connectivitycheck.gstatic.com</domain>
+        <domain includeSubdomains="false">clients3.google.com</domain>
+        <domain includeSubdomains="false">www.gstatic.com</domain>
+    </domain-config>
+</network-security-config>

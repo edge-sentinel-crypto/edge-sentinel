@@ -12,9 +12,15 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "scans")
+@Entity(
+    tableName = "scans",
+    indices = [
+        Index(name = "index_scans_timestamp", value = ["timestamp"])
+    ]
+)
 data class ScanEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

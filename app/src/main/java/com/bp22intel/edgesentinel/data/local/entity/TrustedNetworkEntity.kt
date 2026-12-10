@@ -12,9 +12,16 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "trusted_networks")
+@Entity(
+    tableName = "trusted_networks",
+    indices = [
+        Index(name = "index_trusted_networks_bssid", value = ["bssid"]),
+        Index(name = "index_trusted_networks_ssid", value = ["ssid"])
+    ]
+)
 data class TrustedNetworkEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     @ColumnInfo(name = "bssid") val bssid: String,        // MAC address of the AP

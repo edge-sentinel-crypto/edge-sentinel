@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.SignalCellular4Bar
 import androidx.compose.material.icons.filled.GppBad
@@ -50,6 +51,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.bp22intel.edgesentinel.domain.model.Alert
@@ -261,15 +263,15 @@ fun AlertCard(
                         onClick = { showTrustDialog = true },
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .size(32.dp),
+                            .size(48.dp),
                         colors = IconButtonDefaults.iconButtonColors(
-                            contentColor = AccentBlue.copy(alpha = 0.6f)
+                            contentColor = AccentBlue.copy(alpha = 0.8f)
                         )
                     ) {
                         Icon(
                             imageVector = Icons.Default.Security,
                             contentDescription = "Trust this $trustEntityLabel",
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
@@ -281,65 +283,72 @@ fun AlertCard(
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun AlertDetailChips(detailsJson: String) {
-    val details = try { org.json.JSONObject(detailsJson) } catch (_: Exception) { return }
+    val chips = remember(detailsJson) {
+        val details = try { org.json.JSONObject(detailsJson) } catch (_: Exception) { null }
+            ?: return@remember emptyList<Pair<String, String>>()
 
-    val chips = mutableListOf<Pair<String, String>>() // label to value
+        val parsed = mutableListOf<Pair<String, String>>() // label to value
 
-    // Cell tower info
-    if (details.has("cellId")) {
-        chips.add("CID" to details.optString("cellId", ""))
-    }
-    if (details.has("lac")) {
-        chips.add("LAC" to details.optString("lac", ""))
-    }
-    if (details.has("mcc") && details.has("mnc")) {
-        chips.add("MCC/MNC" to "${details.optInt("mcc")}/${details.optInt("mnc")}")
-    }
-    if (details.has("signalStrength")) {
-        val sig = details.optInt("signalStrength", 0)
-        if (sig != 0) chips.add("Signal" to "${sig} dBm")
-    }
-    if (details.has("networkType")) {
-        chips.add("Network" to details.optString("networkType", ""))
-    }
-    if (details.has("nearbyTowerCount")) {
-        chips.add("Nearby" to "${details.optInt("nearbyTowerCount")} towers")
-    }
-    // WiFi details
-    if (details.has("ssid")) {
-        chips.add("SSID" to details.optString("ssid", ""))
-    }
-    if (details.has("bssid")) {
-        chips.add("BSSID" to details.optString("bssid", ""))
-    }
-    // Downgrade details
-    if (details.has("fromNetwork") && details.has("toNetwork")) {
-        chips.add("Downgrade" to "${details.optString("fromNetwork")} \u2192 ${details.optString("toNetwork")}")
-    }
-    // Cipher
-    if (details.has("cipher")) {
-        chips.add("Cipher" to details.optString("cipher", ""))
+        // Cell tower info
+        if (details.has("cellId")) {
+            parsed.add("CID" to details.optString("cellId", ""))
+        }
+        if (details.has("lac")) {
+            parsed.add("LAC" to details.optString("lac", ""))
+        }
+        if (details.has("mcc") && details.has("mnc")) {
+            parsed.add("MCC/MNC" to "${details.optInt("mcc")}/${details.optInt("mnc")}")
+        }
+        if (details.has("signalStrength")) {
+            val sig = details.optInt("signalStrength", 0)
+            if (sig != 0) parsed.add("Signal" to "${sig} dBm")
+        }
+        if (details.has("networkType")) {
+            parsed.add("Network" to details.optString("networkType", ""))
+        }
+        if (details.has("nearbyTowerCount")) {
+            parsed.add("Nearby" to "${details.optInt("nearbyTowerCount")} towers")
+        }
+        // WiFi details
+        if (details.has("ssid")) {
+            parsed.add("SSID" to details.optString("ssid", ""))
+        }
+        if (details.has("bssid")) {
+            parsed.add("BSSID" to details.optString("bssid", ""))
+        }
+        // Downgrade details
+        if (details.has("fromNetwork") && details.has("toNetwork")) {
+            parsed.add("Downgrade" to "${details.optString("fromNetwork")} \u2192 ${details.optString("toNetwork")}")
+        }
+        // Cipher
+        if (details.has("cipher")) {
+            parsed.add("Cipher" to details.optString("cipher", ""))
+        }
+        parsed
     }
 
     if (chips.isEmpty()) return
 
     androidx.compose.foundation.layout.FlowRow(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         chips.forEach { (label, value) ->
-            androidx.compose.material3.SuggestionChip(
-                onClick = {},
-                label = {
-                    Text(
-                        text = "$label: $value",
-                        style = MaterialTheme.typography.labelSmall,
-                        maxLines = 1
-                    )
-                },
+            androidx.compose.material3.Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
                 modifier = Modifier.heightIn(min = 24.dp)
-            )
+            ) {
+                Text(
+                    text = "$label: $value",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
     }
 }

@@ -12,9 +12,18 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "ble_devices")
+@Entity(
+    tableName = "ble_devices",
+    indices = [
+        Index(name = "index_ble_devices_mac_address", value = ["mac_address"]),
+        Index(name = "index_ble_devices_advertising_data_hash", value = ["advertising_data_hash"]),
+        Index(name = "index_ble_devices_last_seen", value = ["last_seen"]),
+        Index(name = "index_ble_devices_is_tracker_type_last_seen", value = ["is_tracker_type", "last_seen"])
+    ]
+)
 data class BleDeviceEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

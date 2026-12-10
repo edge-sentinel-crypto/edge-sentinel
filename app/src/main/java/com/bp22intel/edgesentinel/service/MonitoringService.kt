@@ -10,14 +10,18 @@
 
 package com.bp22intel.edgesentinel.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.ServiceInfo
 import android.os.BatteryManager
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.bp22intel.edgesentinel.data.local.dao.TrustedNetworkDao
@@ -278,7 +282,32 @@ class MonitoringService : LifecycleService() {
                 return START_NOT_STICKY
             }
             else -> {
-                startForeground(NOTIFICATION_ID, buildStatusNotification(ThreatLevel.CLEAR))
+                val foregroundType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    0
+                }
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        buildStatusNotification(ThreatLevel.CLEAR),
+                        foregroundType
+                    )
+                } catch (e: SecurityException) {
+                    Log.e("MonitoringService", "Foreground service permission denied: ${e.message}", e)
+                    performStopSelf()
+                    return START_NOT_STICKY
+                } catch (e: Exception) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        e is ForegroundServiceStartNotAllowedException
+                    ) {
+                        Log.w("MonitoringService", "Foreground service start not allowed: ${e.message}")
+                        performStopSelf()
+                        return START_NOT_STICKY
+                    }
+                    throw e
+                }
                 startMonitoring()
             }
         }
@@ -405,7 +434,7 @@ class MonitoringService : LifecycleService() {
                             sensorCategory = com.bp22intel.edgesentinel.domain.model.SensorCategory.WIFI,
                             detectionType = result.threatType.name,
                             description = result.summary,
-                            score = result.score.coerceAtMost(1.0),
+                            score = (result.score / 4.0).coerceIn(0.0, 1.0),
                             timestamp = now
                         )
                     }

@@ -20,21 +20,21 @@ val SurfaceVariant = Color(0xFF21262D)
 // Status colors
 val StatusClear = Color(0xFF10B981)
 val StatusSuspicious = Color(0xFFF59E0B)
-val StatusThreat = Color(0xFFEF4444)
+val StatusThreat = Color(0xFFFB8F44)
 
 // Text colors
 val TextPrimary = Color(0xFFF0F6FC)
 val TextSecondary = Color(0xFF8B949E)
-val TextTertiary = Color(0xFF484F58)
+val TextTertiary = Color(0xFF8B949E)
 
 // Fused threat levels
 val StatusElevated = Color(0xFFF59E0B)
 val StatusDangerous = Color(0xFFEF4444)
-val StatusCritical = Color(0xFFDC2626)
+val StatusCritical = Color(0xFFF85149)
 
 // Sensor category indicators
 val SensorCellular = Color(0xFF58A6FF)
-val SensorWifi = Color(0xFF8B5CF6)
+val SensorWifi = Color(0xFF58A6FF)
 val SensorBluetooth = Color(0xFF3B82F6)
 val SensorNetwork = Color(0xFF10B981)
 val SensorBaseline = Color(0xFFF59E0B)

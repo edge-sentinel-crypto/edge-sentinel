@@ -92,9 +92,14 @@ class TravelModeViewModel @Inject constructor(
     private val _isWiping = MutableStateFlow(false)
     val isWiping: StateFlow<Boolean> = _isWiping.asStateFlow()
 
+    private val _isExporting = MutableStateFlow(false)
+    val isExporting: StateFlow<Boolean> = _isExporting.asStateFlow()
+
     init {
-        _checkedItems.value = checklistPrefs.getStringSet(KEY_CHECKED_ITEMS, emptySet()) ?: emptySet()
         viewModelScope.launch {
+            _checkedItems.value = withContext(Dispatchers.IO) {
+                checklistPrefs.getStringSet(KEY_CHECKED_ITEMS, emptySet())?.toSet() ?: emptySet()
+            }
             travelMode.initialize()
         }
     }
@@ -137,12 +142,14 @@ class TravelModeViewModel @Inject constructor(
     }
 
     fun exportData(passphrase: String) {
+        if (_isExporting.value || _isWiping.value) return
         // F5: never write plaintext. A blank passphrase is rejected.
         if (passphrase.isBlank()) {
             _exportError.value = "Export cancelled: a passphrase is required. " +
                 "Travel data is only exported encrypted."
             return
         }
+        _isExporting.value = true
         viewModelScope.launch {
             try {
                 val exporter = TravelExporter(context)
@@ -160,6 +167,8 @@ class TravelModeViewModel @Inject constructor(
                 }
             } catch (e: Exception) {
                 _exportError.value = "Export failed: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                _isExporting.value = false
             }
         }
     }
@@ -180,25 +189,33 @@ class TravelModeViewModel @Inject constructor(
     }
 
     fun wipeTravelData() {
+        if (_isWiping.value || _isExporting.value) return
+        _isWiping.value = true
         viewModelScope.launch {
-            val entryTimestamp = travelState.value.entryTimestamp
-            // NF1: DataWipeManager owns travel-data deletion (alerts, scans and
-            // cells since the travel-mode entry time). The ViewModel does not
-            // delete tables itself.
-            val result = withContext(Dispatchers.IO) {
-                DataWipeManager(context).wipeTravelData(entryTimestamp)
+            try {
+                val entryTimestamp = travelState.value.entryTimestamp
+                // NF1: DataWipeManager owns travel-data deletion (alerts, scans and
+                // cells since the travel-mode entry time). The ViewModel does not
+                // delete tables itself.
+                val result = withContext(Dispatchers.IO) {
+                    DataWipeManager(context).wipeTravelData(entryTimestamp)
+                }
+                if (!result.success) {
+                    // NF4: report the failure; keep travel mode so the user can retry.
+                    _wipeError.value = "Travel data wipe failed. Some data may remain.\n" +
+                        result.errors.joinToString("\n")
+                    return@launch
+                }
+                // Clear travel checklist
+                _checkedItems.value = emptySet()
+                withContext(Dispatchers.IO) {
+                    checklistPrefs.edit().remove(KEY_CHECKED_ITEMS).apply()
+                }
+                // Deactivate travel mode
+                travelMode.confirmExit()
+            } finally {
+                _isWiping.value = false
             }
-            if (!result.success) {
-                // NF4: report the failure; keep travel mode so the user can retry.
-                _wipeError.value = "Travel data wipe failed. Some data may remain.\n" +
-                    result.errors.joinToString("\n")
-                return@launch
-            }
-            // Clear travel checklist
-            _checkedItems.value = emptySet()
-            checklistPrefs.edit().remove(KEY_CHECKED_ITEMS).apply()
-            // Deactivate travel mode
-            travelMode.confirmExit()
         }
     }
 

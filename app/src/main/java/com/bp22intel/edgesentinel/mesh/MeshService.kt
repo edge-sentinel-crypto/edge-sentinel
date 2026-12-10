@@ -10,16 +10,20 @@
 
 package com.bp22intel.edgesentinel.mesh
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.bp22intel.edgesentinel.detection.geo.ThreatGeolocation
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
@@ -66,14 +70,12 @@ class MeshService : Service() {
         fun start(context: Context) {
             try {
                 context.startForegroundService(Intent(context, MeshService::class.java))
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Missing permission to start mesh foreground service: ${e.message}")
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "Foreground service start not allowed in current app state: ${e.message}")
             } catch (e: Exception) {
-                Log.w(TAG, "Could not start foreground service: ${e.message}")
-                // Fallback: try regular service start
-                try {
-                    context.startService(Intent(context, MeshService::class.java))
-                } catch (e2: Exception) {
-                    Log.e(TAG, "Could not start service at all: ${e2.message}")
-                }
+                Log.e(TAG, "Could not start mesh foreground service: ${e.message}")
             }
         }
 
@@ -137,16 +139,33 @@ class MeshService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             createNotificationChannel() // Ensure channel exists before startForeground
-            startForeground(NOTIFICATION_ID, buildNotification())
+            val foregroundType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), foregroundType)
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Missing permission for connectedDevice foreground service: ${e.message}", e)
+            stopSelf()
+            return START_NOT_STICKY
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start foreground: ${e.message}", e)
-            // Still try to run without foreground (may get killed by OS)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                e is ForegroundServiceStartNotAllowedException
+            ) {
+                Log.w(TAG, "Foreground service start not allowed: ${e.message}")
+            } else {
+                Log.e(TAG, "Failed to start foreground: ${e.message}", e)
+            }
+            stopSelf()
+            return START_NOT_STICKY
         }
         try {
             startMesh()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start mesh: ${e.message}", e)
             stopSelf()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }

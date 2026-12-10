@@ -134,6 +134,13 @@ class CaptivePortalDetector @Inject constructor() {
                             httpStatusCode = statusCode
                         )
                     }
+                    statusCode == 429 || statusCode in 500..599 -> {
+                        // Transient rate limit or server error is inconclusive, not a captive portal
+                        CaptivePortalResult(
+                            captivePortalDetected = false,
+                            httpStatusCode = statusCode
+                        )
+                    }
                     else -> {
                         CaptivePortalResult(
                             captivePortalDetected = true,

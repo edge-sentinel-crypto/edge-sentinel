@@ -17,6 +17,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.preferencesDataStore
 import java.io.File
+import java.io.RandomAccessFile
 import java.security.SecureRandom
 
 private val Context.travelWipeDataStore by preferencesDataStore(name = "travel_wipe")
@@ -83,16 +84,17 @@ class SecureDeleter(
             if (length > 0) {
                 val random = SecureRandom()
                 val buffer = ByteArray(minOf(length, 8192L).toInt())
-                repeat(passes) {
-                    file.outputStream().use { out ->
+                RandomAccessFile(file, "rws").use { raf ->
+                    repeat(passes) {
+                        raf.seek(0L)
                         var remaining = length
                         while (remaining > 0) {
                             val toWrite = minOf(remaining, buffer.size.toLong()).toInt()
                             random.nextBytes(buffer)
-                            out.write(buffer, 0, toWrite)
+                            raf.write(buffer, 0, toWrite)
                             remaining -= toWrite
                         }
-                        out.fd.sync()
+                        raf.fd.sync()
                     }
                 }
             }
@@ -198,9 +200,29 @@ class DataWipeManager(private val context: Context) {
                 filesDeleted += deleter.deleteDirectory(travelDir)
             }
 
+            // Clean plaintext CSV exports in cacheDir/exports for both TRAVEL_DATA and ALL_DATA wipes
+            val exportsCacheDir = File(context.cacheDir, "exports")
+            if (exportsCacheDir.exists()) {
+                filesDeleted += deleter.deleteDirectory(exportsCacheDir)
+            }
+
             if (scope == WipeScope.ALL_DATA) {
-                // Clear explicit SharedPreferences known to hold sensitive credentials
-                listOf("edge_sentinel", "travel_checklist", "trusted_mitm_services", "network_integrity_history").forEach { name ->
+                // Dynamically enumerate all SharedPreferences XML files plus known names
+                val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
+                val discoveredPrefNames = prefsDir.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".xml") }
+                    ?.map { it.name.removeSuffix(".xml") }
+                    ?: emptyList()
+                val allPrefNames = (discoveredPrefNames + listOf(
+                    "edge_sentinel",
+                    "travel_checklist",
+                    "trusted_mitm_services",
+                    "network_integrity_history",
+                    "tower_database_prefs",
+                    "osmdroid",
+                    "panic_wipe_status"
+                )).distinct()
+                allPrefNames.forEach { name ->
                     try {
                         val ok = context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
                         if (!ok) errors.add("Failed to clear SharedPreferences $name (commit returned false)")
@@ -209,14 +231,23 @@ class DataWipeManager(private val context: Context) {
                     }
                 }
 
-                // Delete all app databases and their directory (-wal, -shm files)
+                // Overwrite and delete all app databases and sidecar files (-wal, -shm, -journal)
+                // BEFORE calling deleteDatabase() so original flash blocks are overwritten in place.
                 val dbNames = (context.databaseList().toList() + listOf("edge_sentinel.db", "edge_sentinel_database")).distinct()
                 for (dbName in dbNames) {
                     try {
-                        val existed = context.getDatabasePath(dbName).exists()
+                        val mainDbFile = context.getDatabasePath(dbName)
+                        val existed = mainDbFile.exists()
+                        for (suffix in listOf("", "-wal", "-shm", "-journal")) {
+                            val candidate = File(mainDbFile.path + suffix)
+                            if (candidate.exists() && candidate.isFile) {
+                                if (deleter.deleteFile(candidate)) filesDeleted++
+                            }
+                        }
+                        val stillExists = mainDbFile.exists()
                         val deleted = context.deleteDatabase(dbName)
-                        if (deleted) filesDeleted++
-                        else if (existed || context.getDatabasePath(dbName).exists()) {
+                        if (deleted && stillExists) filesDeleted++
+                        else if (existed && context.getDatabasePath(dbName).exists()) {
                             errors.add("Failed to delete database $dbName (deleteDatabase returned false)")
                         }
                     } catch (e: Exception) {
@@ -238,7 +269,6 @@ class DataWipeManager(private val context: Context) {
                 }
 
                 // Clear all shared preferences files
-                val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
                 if (prefsDir.exists()) {
                     filesDeleted += deleter.deleteDirectory(prefsDir)
                 }
@@ -316,6 +346,11 @@ class DataWipeManager(private val context: Context) {
                     android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
                 )
                 db.use {
+                    try {
+                        it.rawQuery("PRAGMA secure_delete = ON", null).use { c -> c.moveToFirst() }
+                    } catch (e: Exception) {
+                        errors.add("Failed to enable PRAGMA secure_delete: ${e.message ?: e.javaClass.simpleName}")
+                    }
                     if (scope == WipeScope.TRAVEL_DATA) {
                         // Only clear travel-period data. Real table names are
                         // `alerts`, `scans`, `cells` (there is no travel_sessions
@@ -335,6 +370,11 @@ class DataWipeManager(private val context: Context) {
                                 cleared++
                             }
                         }
+                    }
+                    try {
+                        it.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { c -> c.moveToFirst() }
+                    } catch (e: Exception) {
+                        errors.add("Failed to checkpoint WAL: ${e.message ?: e.javaClass.simpleName}")
                     }
                     it.execSQL("VACUUM")
                 }

@@ -14,6 +14,8 @@ import android.app.Application
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
 import com.bp22intel.edgesentinel.data.local.dao.AlertDao
+import com.bp22intel.edgesentinel.data.local.dao.ScanDao
+import com.bp22intel.edgesentinel.detection.bluetooth.BleDeviceTracker
 import com.bp22intel.edgesentinel.detection.tower.TowerDatabaseManager
 import com.bp22intel.edgesentinel.notification.NotificationChannels
 import com.bp22intel.edgesentinel.service.ScanWorker
@@ -35,6 +37,12 @@ class EdgeSentinelApp : Application(), Configuration.Provider {
 
     @Inject
     lateinit var alertDao: AlertDao
+
+    @Inject
+    lateinit var scanDao: ScanDao
+
+    @Inject
+    lateinit var bleDeviceTracker: BleDeviceTracker
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -69,15 +77,20 @@ class EdgeSentinelApp : Application(), Configuration.Provider {
             }
         }
 
-        // Clean up old alerts based on retention policy
+        // Clean up old alerts, scan history, and stale BLE devices based on retention policy
         appScope.launch {
             try {
                 val retentionMs = DEFAULT_RETENTION_DAYS.toLong() * 24 * 60 * 60 * 1000
                 val cutoff = System.currentTimeMillis() - retentionMs
                 alertDao.deleteBefore(cutoff)
-                android.util.Log.d("EdgeSentinelApp", "Alert cleanup: removed alerts older than $DEFAULT_RETENTION_DAYS days")
+                scanDao.deleteBefore(cutoff)
+                bleDeviceTracker.pruneOldDevices(retentionMs)
+                android.util.Log.d(
+                    "EdgeSentinelApp",
+                    "Retention cleanup: removed alerts, scans, and BLE devices older than $DEFAULT_RETENTION_DAYS days"
+                )
             } catch (e: Exception) {
-                android.util.Log.e("EdgeSentinelApp", "Alert cleanup failed", e)
+                android.util.Log.e("EdgeSentinelApp", "Retention cleanup failed", e)
             }
         }
     }

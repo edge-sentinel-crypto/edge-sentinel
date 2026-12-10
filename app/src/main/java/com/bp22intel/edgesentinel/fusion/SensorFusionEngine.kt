@@ -130,17 +130,15 @@ class SensorFusionEngine @Inject constructor(
         val matchedRules = mutableListOf<FusionRule>()
 
         for (rule in rules) {
-            val detectionsToCheck = if (rule.requireSameLocation) {
+            val matched = if (rule.requireSameLocation) {
                 // Check each spatial group separately
                 spatialGroups.values.any { group -> rule.matches(group) }
             } else {
                 rule.matches(temporallyCorrelated)
             }
 
-            if (detectionsToCheck is Boolean && detectionsToCheck) {
+            if (matched) {
                 matchedRules.add(rule)
-            } else if (detectionsToCheck is Boolean) {
-                // Not matched, skip
             }
         }
 
@@ -233,7 +231,7 @@ class SensorFusionEngine @Inject constructor(
 
         // Multi-sensor correlation increases confidence
         val sensorDiversity = detections.map { it.sensorCategory }.distinct().size
-        val diversityBoost = (sensorDiversity - 1) * 0.1
+        val diversityBoost = (sensorDiversity - 1).coerceAtLeast(0) * 0.1
 
         return (avgScore + ruleBoost + diversityBoost).coerceIn(0.0, 1.0)
     }

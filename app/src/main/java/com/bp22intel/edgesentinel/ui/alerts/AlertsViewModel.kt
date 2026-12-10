@@ -49,16 +49,20 @@ class AlertsViewModel @Inject constructor(
     private val _selectedCategoryFilter = MutableStateFlow(CategoryFilter.ALL)
     val selectedCategoryFilter: StateFlow<CategoryFilter> = _selectedCategoryFilter.asStateFlow()
 
+    private val _includeAcknowledged = MutableStateFlow(false)
+    val includeAcknowledged: StateFlow<Boolean> = _includeAcknowledged.asStateFlow()
+
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     val alerts: StateFlow<List<Alert>> = combine(
         alertRepository.getAllAlerts(),
         _selectedFilter,
-        _selectedCategoryFilter
-    ) { allAlerts, filter, categoryFilter ->
-        // Hide acknowledged alerts
-        var filteredAlerts = allAlerts.filter { !it.acknowledged }
+        _selectedCategoryFilter,
+        _includeAcknowledged
+    ) { allAlerts, filter, categoryFilter, includeAck ->
+        // Hide acknowledged alerts unless user explicitly enables them
+        var filteredAlerts = if (includeAck) allAlerts else allAlerts.filter { !it.acknowledged }
 
         // Apply severity filter
         filteredAlerts = when (filter) {
@@ -86,6 +90,10 @@ class AlertsViewModel @Inject constructor(
 
     fun setCategoryFilter(filter: CategoryFilter) {
         _selectedCategoryFilter.value = filter
+    }
+
+    fun setIncludeAcknowledged(include: Boolean) {
+        _includeAcknowledged.value = include
     }
 
     fun acknowledgeAlert(id: Long) {

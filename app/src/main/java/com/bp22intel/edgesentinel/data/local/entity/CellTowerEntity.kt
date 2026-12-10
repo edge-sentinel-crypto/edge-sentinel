@@ -12,9 +12,18 @@ package com.bp22intel.edgesentinel.data.local.entity
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "cells")
+@Entity(
+    tableName = "cells",
+    indices = [
+        Index(name = "index_cells_mcc_mnc_lac_cid", value = ["mcc", "mnc", "lac_tac", "cid"], unique = true),
+        Index(name = "index_cells_last_seen", value = ["last_seen"]),
+        Index(name = "index_cells_cid", value = ["cid"]),
+        Index(name = "index_cells_lac_tac", value = ["lac_tac"])
+    ]
+)
 data class CellTowerEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,

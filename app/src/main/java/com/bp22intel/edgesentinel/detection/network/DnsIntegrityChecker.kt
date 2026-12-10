@@ -16,6 +16,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -86,7 +87,7 @@ class DnsIntegrityChecker @Inject constructor() {
      * Checks a single domain by comparing device DNS against trusted resolvers.
      */
     suspend fun checkDomain(domain: String): DnsCheckResult = withContext(Dispatchers.IO) {
-        val deviceResult = resolveWithDefault(domain)
+        val deviceResult = resolveWithDefault(domain, ipv4Only = true)
         val trustedResults = TRUSTED_RESOLVERS.map { (addr, name) ->
             async { resolveWithResolver(domain, addr, name) }
         }.awaitAll()
@@ -95,7 +96,9 @@ class DnsIntegrityChecker @Inject constructor() {
             .flatMap { it.resolvedAddresses }
             .toSet()
 
-        // Hijack detected if device returns addresses that NO trusted resolver returned
+        // Compare IPv4 A records only. On IPv6-only or NAT64 networks where the
+        // system resolver returns no IPv4 addresses, treat the comparison as clean
+        // rather than raising a false-positive DNS_HIJACK against Type-A UDP answers.
         val deviceAddresses = deviceResult.resolvedAddresses.toSet()
         val hijackDetected = if (deviceAddresses.isNotEmpty() && trustedAddresses.isNotEmpty()) {
             (deviceAddresses - trustedAddresses).isNotEmpty() &&
@@ -137,11 +140,18 @@ class DnsIntegrityChecker @Inject constructor() {
 
     /**
      * Resolves a domain using the device's default DNS resolver (system InetAddress).
+     * When [ipv4Only] is true, filters results to [Inet4Address] for parity with UDP Type-A queries.
      */
-    private fun resolveWithDefault(domain: String): DnsResolverResult {
+    private fun resolveWithDefault(domain: String, ipv4Only: Boolean = false): DnsResolverResult {
         val start = System.currentTimeMillis()
         return try {
-            val addresses = InetAddress.getAllByName(domain)
+            val allResolved = InetAddress.getAllByName(domain)
+            val filtered = if (ipv4Only) {
+                allResolved.filterIsInstance<Inet4Address>()
+            } else {
+                allResolved.toList()
+            }
+            val addresses = filtered
                 .map { it.hostAddress ?: "" }
                 .filter { it.isNotEmpty() }
             DnsResolverResult(

@@ -83,6 +83,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,6 +98,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bp22intel.edgesentinel.detection.geo.HeatMapPoint
 import com.bp22intel.edgesentinel.mesh.MeshViewModel
 import com.bp22intel.edgesentinel.ui.map.HeatMapLegend
@@ -117,6 +121,7 @@ import com.bp22intel.edgesentinel.ui.map.applyEdgeSentinelMapStyle
 import org.osmdroid.config.Configuration
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
@@ -364,6 +369,11 @@ private fun SweepTopBar(
 
 // ── Map View ────────────────────────────────────────────────────────────
 
+private fun isValidCoordinate(lat: Double, lng: Double): Boolean =
+    lat.isFinite() && lng.isFinite() &&
+        lat in -90.0..90.0 && lng in -180.0..180.0 &&
+        !(lat == 0.0 && lng == 0.0)
+
 @Composable
 private fun SweepMapView(
     uiState: SweepUiState,
@@ -372,6 +382,8 @@ private fun SweepMapView(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasCenteredOnce by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         Configuration.getInstance().load(
@@ -385,7 +397,7 @@ private fun SweepMapView(
         MapView(context).apply {
             applyEdgeSentinelMapStyle()
             setMultiTouchControls(true)
-            setBuiltInZoomControls(false)
+            zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             setBackgroundColor(0xFF0D1117.toInt())
             minZoomLevel = 3.0
             maxZoomLevel = 19.0
@@ -420,16 +432,18 @@ private fun SweepMapView(
             mapView.overlays.add(heatMapOverlay)
         }
 
-        // ── Coverage polygon (connecting peer positions) ────────
+        val hasValidUserLocation = isValidCoordinate(uiState.userLat, uiState.userLng)
+
+        // Coverage polygon (connecting peer positions)
         val polygonPoints = mutableListOf<GeoPoint>()
-        if (uiState.userLat != 0.0) {
+        if (hasValidUserLocation) {
             polygonPoints.add(GeoPoint(uiState.userLat, uiState.userLng))
         }
         // For peers with known positions from observations
         uiState.targets.flatMap { it.observations }
             .distinctBy { it.deviceId }
             .forEach { obs ->
-                if (obs.latCoarse != 0.0) {
+                if (isValidCoordinate(obs.latCoarse, obs.lngCoarse)) {
                     polygonPoints.add(GeoPoint(obs.latCoarse, obs.lngCoarse))
                 }
             }
@@ -443,12 +457,14 @@ private fun SweepMapView(
             mapView.overlays.add(coveragePoly)
         }
 
-        // ── Observation lines (peer → tower) ───────────────────
+        // Observation lines (peer to tower)
         uiState.targets.forEach { target ->
-            if (target.hasEstimate) {
-                val towerPoint = GeoPoint(target.estimatedLat!!, target.estimatedLng!!)
+            val estLat = target.estimatedLat
+            val estLng = target.estimatedLng
+            if (target.hasEstimate && estLat != null && estLng != null && isValidCoordinate(estLat, estLng)) {
+                val towerPoint = GeoPoint(estLat, estLng)
                 target.observations.forEach { obs ->
-                    if (obs.latCoarse != 0.0) {
+                    if (isValidCoordinate(obs.latCoarse, obs.lngCoarse)) {
                         val isFlashing = obs.deviceId == uiState.flashObservationDeviceId
                         val line = Polyline(mapView).apply {
                             addPoint(GeoPoint(obs.latCoarse, obs.lngCoarse))
@@ -463,10 +479,12 @@ private fun SweepMapView(
             }
         }
 
-        // ── Suspicious towers (red pulsing + accuracy rings) ───
+        // Suspicious towers (red pulsing + accuracy rings)
         uiState.targets.forEach { target ->
-            if (target.hasEstimate) {
-                val towerPoint = GeoPoint(target.estimatedLat!!, target.estimatedLng!!)
+            val estLat = target.estimatedLat
+            val estLng = target.estimatedLng
+            if (target.hasEstimate && estLat != null && estLng != null && isValidCoordinate(estLat, estLng)) {
+                val towerPoint = GeoPoint(estLat, estLng)
 
                 // Accuracy ring
                 val accuracy = target.accuracyMeters ?: 500.0
@@ -509,11 +527,11 @@ private fun SweepMapView(
             }
         }
 
-        // ── Peer position markers (from observations) ──────────
+        // Peer position markers (from observations)
         uiState.targets.flatMap { it.observations }
             .distinctBy { it.deviceId }
             .forEachIndexed { index, obs ->
-                if (obs.latCoarse != 0.0) {
+                if (isValidCoordinate(obs.latCoarse, obs.lngCoarse)) {
                     val peerMarker = Marker(mapView).apply {
                         position = GeoPoint(obs.latCoarse, obs.lngCoarse)
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -527,8 +545,8 @@ private fun SweepMapView(
                 }
             }
 
-        // ── User position (blue pulsing dot) ───────────────────
-        if (uiState.userLat != 0.0) {
+        // User position (blue pulsing dot)
+        if (hasValidUserLocation) {
             val userMarker = Marker(mapView).apply {
                 position = GeoPoint(uiState.userLat, uiState.userLng)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -538,52 +556,73 @@ private fun SweepMapView(
             mapView.overlays.add(userMarker)
         }
 
-        // ── Dropped pins ───────────────────────────────────────
+        // Dropped pins
         uiState.markers.forEach { marker ->
-            val pinMarker = Marker(mapView).apply {
-                position = GeoPoint(marker.lat, marker.lng)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                title = marker.note
-                snippet = formatTimestamp(marker.timestamp)
-                icon = BitmapDrawable(context.resources, createPinBitmap())
-            }
-            mapView.overlays.add(pinMarker)
-        }
-
-        // Fit to points
-        val allPoints = mutableListOf<GeoPoint>()
-        if (uiState.userLat != 0.0) {
-            allPoints.add(GeoPoint(uiState.userLat, uiState.userLng))
-        }
-        uiState.targets.forEach { target ->
-            if (target.hasEstimate) {
-                allPoints.add(GeoPoint(target.estimatedLat!!, target.estimatedLng!!))
+            if (isValidCoordinate(marker.lat, marker.lng)) {
+                val pinMarker = Marker(mapView).apply {
+                    position = GeoPoint(marker.lat, marker.lng)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                    title = marker.note
+                    snippet = formatTimestamp(marker.timestamp)
+                    icon = BitmapDrawable(context.resources, createPinBitmap())
+                }
+                mapView.overlays.add(pinMarker)
             }
         }
-        uiState.targets.flatMap { it.observations }
-            .filter { it.latCoarse != 0.0 }
-            .forEach { allPoints.add(GeoPoint(it.latCoarse, it.lngCoarse)) }
 
-        if (allPoints.size > 1) {
-            val bbox = BoundingBox.fromGeoPoints(allPoints)
-            mapView.post {
-                try {
-                    mapView.zoomToBoundingBox(bbox.increaseByScale(1.4f), true)
-                } catch (_: Exception) {
-                    mapView.controller.setZoom(15.0)
-                    if (allPoints.isNotEmpty()) mapView.controller.setCenter(allPoints.first())
+        // Fit camera only once on the first valid fix so user pan/zoom is not hijacked on every GPS tick
+        if (!hasCenteredOnce) {
+            val allPoints = mutableListOf<GeoPoint>()
+            if (hasValidUserLocation) {
+                allPoints.add(GeoPoint(uiState.userLat, uiState.userLng))
+            }
+            uiState.targets.forEach { target ->
+                val estLat = target.estimatedLat
+                val estLng = target.estimatedLng
+                if (target.hasEstimate && estLat != null && estLng != null && isValidCoordinate(estLat, estLng)) {
+                    allPoints.add(GeoPoint(estLat, estLng))
                 }
             }
-        } else if (allPoints.size == 1) {
-            mapView.controller.setCenter(allPoints.first())
+            uiState.targets.flatMap { it.observations }
+                .filter { isValidCoordinate(it.latCoarse, it.lngCoarse) }
+                .forEach { allPoints.add(GeoPoint(it.latCoarse, it.lngCoarse)) }
+
+            if (allPoints.size > 1) {
+                val bbox = BoundingBox.fromGeoPoints(allPoints)
+                mapView.post {
+                    try {
+                        mapView.zoomToBoundingBox(bbox.increaseByScale(1.4f), true)
+                    } catch (_: Exception) {
+                        mapView.controller.setZoom(15.0)
+                        if (allPoints.isNotEmpty()) mapView.controller.setCenter(allPoints.first())
+                    }
+                }
+                hasCenteredOnce = true
+            } else if (allPoints.size == 1) {
+                mapView.controller.setCenter(allPoints.first())
+                hasCenteredOnce = true
+            }
         }
 
         mapView.invalidate()
     }
 
-    DisposableEffect(Unit) {
+    // Lifecycle management for osmdroid with proper onDetach cleanup
+    DisposableEffect(lifecycleOwner, mapView) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         mapView.onResume()
-        onDispose { mapView.onPause() }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mapView.onPause()
+            mapView.onDetach()
+        }
     }
 
     AndroidView(factory = { mapView }, modifier = modifier)
@@ -600,6 +639,9 @@ private fun SweepBottomPanel(
     onMarkLocation: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val currentExpanded by rememberUpdatedState(expanded)
+    val currentOnToggleExpand by rememberUpdatedState(onToggleExpand)
+
     Column(
         modifier = modifier
             .background(
@@ -613,9 +655,31 @@ private fun SweepBottomPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .pointerInput(Unit) {
-                    detectVerticalDragGestures { _, dragAmount ->
-                        if (dragAmount < -20) onToggleExpand()
-                        if (dragAmount > 20 && expanded) onToggleExpand()
+                    var dragTotal = 0f
+                    var toggledThisDrag = false
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            dragTotal = 0f
+                            toggledThisDrag = false
+                        },
+                        onDragEnd = {
+                            dragTotal = 0f
+                            toggledThisDrag = false
+                        },
+                        onDragCancel = {
+                            dragTotal = 0f
+                            toggledThisDrag = false
+                        }
+                    ) { _, dragAmount ->
+                        if (toggledThisDrag) return@detectVerticalDragGestures
+                        dragTotal += dragAmount
+                        if (dragTotal < -20f && !currentExpanded) {
+                            toggledThisDrag = true
+                            currentOnToggleExpand()
+                        } else if (dragTotal > 20f && currentExpanded) {
+                            toggledThisDrag = true
+                            currentOnToggleExpand()
+                        }
                     }
                 }
                 .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -653,12 +717,12 @@ private fun SweepBottomPanel(
                     modifier = Modifier.weight(1f)
                 )
 
-                IconButton(onClick = onToggleExpand, modifier = Modifier.size(24.dp)) {
+                IconButton(onClick = onToggleExpand, modifier = Modifier.size(48.dp)) {
                     Icon(
                         imageVector = if (expanded) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
                         contentDescription = "Toggle panel",
                         tint = TextSecondary,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(24.dp)
                     )
                 }
             }

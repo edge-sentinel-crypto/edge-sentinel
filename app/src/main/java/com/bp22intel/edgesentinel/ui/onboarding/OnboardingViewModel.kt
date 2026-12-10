@@ -33,9 +33,9 @@ class OnboardingViewModel @Inject constructor(
         private val KEY_ONBOARDING_COMPLETE = booleanPreferencesKey("onboarding_complete")
     }
 
-    val isOnboardingComplete: StateFlow<Boolean> = dataStore.data
-        .map { prefs -> prefs[KEY_ONBOARDING_COMPLETE] ?: false }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    val isOnboardingComplete: StateFlow<Boolean?> = dataStore.data
+        .map<Preferences, Boolean?> { prefs -> prefs[KEY_ONBOARDING_COMPLETE] ?: false }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     fun completeOnboarding() {
         viewModelScope.launch {

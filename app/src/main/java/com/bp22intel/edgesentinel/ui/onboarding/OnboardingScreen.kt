@@ -48,7 +48,6 @@ import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Shield
-import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -59,12 +58,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -111,13 +111,6 @@ private val permissionItems = listOf(
         reason = "Reads your network connection type (LTE, 5G, 3G) and monitors for " +
             "forced downgrades. This is how Edge Sentinel detects when an attacker " +
             "forces your phone onto a weaker, interceptable network."
-    ),
-    PermissionItem(
-        icon = Icons.Default.Sms,
-        name = "SMS",
-        reason = "Detects silent SMS (Type-0) messages — invisible pings used by " +
-            "surveillance systems to track your location without your knowledge. " +
-            "Edge Sentinel never reads your personal messages."
     ),
     PermissionItem(
         icon = Icons.Default.Notifications,
@@ -170,26 +163,26 @@ fun OnboardingScreen(
     viewModel: OnboardingViewModel = hiltViewModel(),
     onOnboardingComplete: () -> Unit
 ) {
-    val isOnboardingComplete by viewModel.isOnboardingComplete.collectAsState()
+    val isOnboardingComplete by viewModel.isOnboardingComplete.collectAsStateWithLifecycle()
 
     // Skip onboarding if already completed
     LaunchedEffect(isOnboardingComplete) {
-        if (isOnboardingComplete) {
+        if (isOnboardingComplete == true) {
             onOnboardingComplete()
         }
     }
 
-    // Don't render anything while checking DataStore
-    if (isOnboardingComplete) return
+    // Do not render while DataStore is still loading or already completed
+    if (isOnboardingComplete != false) return
 
-    var currentPage by remember { mutableIntStateOf(0) }
+    var currentPage by rememberSaveable { mutableIntStateOf(0) }
     val context = LocalContext.current
     var batteryOptExempt by remember { mutableStateOf(isBatteryOptimizationExempt(context)) }
 
     // Track permission denial state
     var deniedCritical by remember { mutableStateOf<List<String>>(emptyList()) }
     var deniedNiceToHave by remember { mutableStateOf<List<String>>(emptyList()) }
-    var permissionsRequested by remember { mutableStateOf(false) }
+    var permissionsRequested by rememberSaveable { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -200,7 +193,6 @@ fun OnboardingScreen(
             Manifest.permission.READ_PHONE_STATE
         )
         val niceToHavePermissions = buildList {
-            add(Manifest.permission.RECEIVE_SMS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
@@ -209,8 +201,19 @@ fun OnboardingScreen(
         deniedCritical = criticalPermissions.filter { results[it] != true }
         deniedNiceToHave = niceToHavePermissions.filter { results[it] != true }
 
-        // Always advance — but warning card will show on next page if permissions denied
-        currentPage++
+        // Always advance; warning card shows on next page if permissions were denied
+        if (currentPage < pages.lastIndex) {
+            currentPage++
+        }
+    }
+
+    val batteryOptLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        batteryOptExempt = isBatteryOptimizationExempt(context)
+        if (currentPage < pages.lastIndex) {
+            currentPage++
+        }
     }
 
     Column(
@@ -372,10 +375,20 @@ fun OnboardingScreen(
             Button(
                 onClick = {
                     if (!batteryOptExempt) {
-                        requestBatteryOptimizationExemption(context)
+                        val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        try {
+                            batteryOptLauncher.launch(intent)
+                        } catch (_: Exception) {
+                            batteryOptExempt = isBatteryOptimizationExempt(context)
+                            if (currentPage < pages.lastIndex) {
+                                currentPage++
+                            }
+                        }
+                    } else {
+                        currentPage++
                     }
-                    batteryOptExempt = isBatteryOptimizationExempt(context)
-                    currentPage++
                 },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
@@ -383,7 +396,7 @@ fun OnboardingScreen(
                 )
             ) {
                 Text(
-                    text = if (batteryOptExempt) "Already Exempt ✓" else "Disable Battery Optimization",
+                    text = if (batteryOptExempt) "Already Exempt" else "Disable Battery Optimization",
                     color = BackgroundPrimary
                 )
             }
@@ -394,14 +407,12 @@ fun OnboardingScreen(
                     val permissions = mutableListOf(
                         Manifest.permission.ACCESS_FINE_LOCATION,
                         Manifest.permission.ACCESS_COARSE_LOCATION,
-                        Manifest.permission.READ_PHONE_STATE,
-                        Manifest.permission.RECEIVE_SMS
+                        Manifest.permission.READ_PHONE_STATE
                     )
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         permissions.add(Manifest.permission.POST_NOTIFICATIONS)
                     }
                     permissionLauncher.launch(permissions.toTypedArray())
-                    // Don't advance here — the launcher callback handles it
                 },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
@@ -448,18 +459,10 @@ private fun isBatteryOptimizationExempt(context: Context): Boolean {
     return pm.isIgnoringBatteryOptimizations(context.packageName)
 }
 
-private fun requestBatteryOptimizationExemption(context: Context) {
-    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-        data = Uri.parse("package:${context.packageName}")
-    }
-    context.startActivity(intent)
-}
-
 private fun permissionLabel(permission: String): String = when (permission) {
     Manifest.permission.ACCESS_FINE_LOCATION -> "Location"
     Manifest.permission.READ_PHONE_STATE -> "Phone State"
     Manifest.permission.POST_NOTIFICATIONS -> "Notifications"
-    Manifest.permission.RECEIVE_SMS -> "SMS"
     else -> permission.substringAfterLast('.')
 }
 
@@ -469,9 +472,7 @@ private fun permissionImpact(permission: String): String = when (permission) {
     Manifest.permission.READ_PHONE_STATE ->
         "Cannot detect network downgrades or connection type changes"
     Manifest.permission.POST_NOTIFICATIONS ->
-        "Will monitor silently — no real-time threat alerts"
-    Manifest.permission.RECEIVE_SMS ->
-        "Cannot detect silent SMS / Type-0 pings used for location tracking"
+        "Will monitor silently without real-time threat alerts"
     else -> "Reduced detection capability"
 }
 

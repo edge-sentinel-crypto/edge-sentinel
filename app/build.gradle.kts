@@ -50,7 +50,15 @@ val prepareTowerAssets by tasks.registering {
     }
 }
 
-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
+tasks.matching {
+    (it.name.startsWith("merge") && it.name.endsWith("Assets")) ||
+        it.name.startsWith("lintAnalyze") ||
+        it.name.startsWith("lintVitalAnalyze") ||
+        (it.name.startsWith("generate") && it.name.endsWith("LintReportModel")) ||
+        (it.name.startsWith("generate") && it.name.endsWith("LintVitalReportModel")) ||
+        it.name.startsWith("lintReport") ||
+        it.name.startsWith("lintVitalReport")
+}.configureEach {
     dependsOn(prepareTowerAssets)
 }
 
@@ -62,8 +70,8 @@ android {
         applicationId = "com.bp22intel.edgesentinel"
         minSdk = 26
         targetSdk = 35
-        versionCode = 99
-        versionName = "2.0.99"
+        versionCode = 100
+        versionName = "2.0.100"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

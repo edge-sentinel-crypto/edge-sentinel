@@ -143,6 +143,9 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
         val timestamp: Long
     )
 
+    /** Guards access-order LRU maps and history buffers across concurrent scans. */
+    private val stateLock = Any()
+
     /** Observation state per cell, keyed by "mcc:mnc:lacTac:cid". */
     private val cellObservations = LinkedHashMap<String, CellObservation>(64, 0.75f, true)
 
@@ -167,8 +170,8 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
     override suspend fun analyze(
         cells: List<CellTower>,
         history: List<CellTower>
-    ): DetectionResult? {
-        if (cells.isEmpty()) return null
+    ): DetectionResult? = synchronized(stateLock) {
+        if (cells.isEmpty()) return@synchronized null
 
         val now = System.currentTimeMillis()
         val indicators = mutableMapOf<String, String>()
@@ -250,7 +253,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
             indicators["history_transients"] = historyTransients.joinToString("; ")
         }
 
-        if (score <= 0.0) return null
+        if (score <= 0.0) return@synchronized null
 
         // Evict old entries to bound memory
         evictStaleEntries(now)
@@ -261,7 +264,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
             else -> Confidence.LOW
         }
 
-        return DetectionResult(
+        DetectionResult(
             threatType = selectThreatType(indicators),
             score = score,
             confidence = confidence,

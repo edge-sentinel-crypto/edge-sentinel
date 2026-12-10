@@ -17,6 +17,11 @@ import androidx.room.Query
 import com.bp22intel.edgesentinel.data.local.entity.KnownTowerEntity
 import kotlinx.coroutines.flow.Flow
 
+data class CountryTowerCount(
+    val mcc: Int,
+    val towerCount: Int
+)
+
 @Dao
 interface KnownTowerDao {
     @Query("SELECT * FROM known_towers WHERE mcc = :mcc AND mnc = :mnc AND lac = :lac AND cid = :cid LIMIT 1")
@@ -43,9 +48,23 @@ interface KnownTowerDao {
     @Query("DELETE FROM known_towers WHERE mcc IN (:mccs)")
     suspend fun deleteTowersByCountries(mccs: List<Int>)
 
+    @Query("DELETE FROM known_towers WHERE mcc IN (:mccs) AND updated < :importTimestamp")
+    suspend fun deleteStaleTowers(mccs: List<Int>, importTimestamp: Long): Int
+
     @Query("SELECT DISTINCT mcc FROM known_towers ORDER BY mcc")
     suspend fun getInstalledCountries(): List<Int>
 
-    @Query("SELECT * FROM known_towers WHERE latitude BETWEEN :minLat AND :maxLat AND longitude BETWEEN :minLng AND :maxLng")
-    suspend fun findTowersInArea(minLat: Double, maxLat: Double, minLng: Double, maxLng: Double): List<KnownTowerEntity>
+    suspend fun getInstalledMccs(): List<Int> = getInstalledCountries()
+
+    @Query("SELECT mcc, COUNT(*) AS towerCount FROM known_towers GROUP BY mcc ORDER BY mcc")
+    suspend fun getTowerCountsByCountry(): List<CountryTowerCount>
+
+    @Query("SELECT * FROM known_towers WHERE latitude BETWEEN :minLat AND :maxLat AND longitude BETWEEN :minLng AND :maxLng ORDER BY samples DESC LIMIT :limit")
+    suspend fun findTowersInArea(
+        minLat: Double,
+        maxLat: Double,
+        minLng: Double,
+        maxLng: Double,
+        limit: Int = 500
+    ): List<KnownTowerEntity>
 }

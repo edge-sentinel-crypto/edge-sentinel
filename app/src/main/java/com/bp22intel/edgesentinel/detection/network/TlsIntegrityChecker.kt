@@ -123,27 +123,32 @@ class TlsIntegrityChecker @Inject constructor(
                     val issuerDN = leafCert.issuerX500Principal.name
                     val fingerprint = computeFingerprint(leafCert)
 
-                    // Check if issuer matches expected CA
-                    val issuerMatchesExpected = probe.expectedIssuerKeywords.any { keyword ->
-                        issuerDN.contains(keyword, ignoreCase = true)
-                    }
-
-                    // Check against stored fingerprint (if available)
+                    // Compare against previously stored TOFU fingerprint before any update
                     val storedFingerprint = prefs.getString(probe.hostname, null)
                     val fingerprintMatches = if (storedFingerprint != null) {
                         storedFingerprint == fingerprint
                     } else null
 
-                    // Store this fingerprint for future comparison
-                    storeFingerprint(probe.hostname, fingerprint)
+                    // Check if any certificate in the presented chain matches an expected CA
+                    val chainIssuers = certs.mapNotNull { (it as? X509Certificate)?.issuerX500Principal?.name }
+                    val issuerMatchesExpected = chainIssuers.any { dn ->
+                        probe.expectedIssuerKeywords.any { keyword ->
+                            dn.contains(keyword, ignoreCase = true)
+                        }
+                    }
 
-                    // MITM detected if issuer doesn't match AND fingerprint changed
-                    // (fingerprint change alone can be legitimate rotation)
-                    val mitmDetected = !issuerMatchesExpected
+                    // MITM detected if issuer does not match expected CAs AND the stored TOFU
+                    // fingerprint does not match (matching stored fingerprint confirms no change)
+                    val mitmDetected = !issuerMatchesExpected && fingerprintMatches != true
+
+                    // Only persist TOFU fingerprint when validation succeeds with no MITM detected
+                    if (!mitmDetected) {
+                        storeFingerprint(probe.hostname, fingerprint)
+                    }
 
                     TlsCheckResult(
                         hostname = probe.hostname,
-                        certificateChainValid = issuerMatchesExpected,
+                        certificateChainValid = !mitmDetected,
                         mitmDetected = mitmDetected,
                         presentedIssuer = issuerDN,
                         expectedIssuer = probe.expectedIssuerKeywords.joinToString(" / "),

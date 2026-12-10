@@ -12,7 +12,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 /**
  * Explicit Room migrations for the Edge Sentinel database.
  *
- * Every schema step from v1..v9 that involves a structural change has an
+ * Every schema step from v1..v11 that involves a structural change has an
  * explicit migration here. There is intentionally NO destructive fallback in
  * the Room builder: a missing migration must fail loudly in QA rather than
  * silently wiping a user's threat history, learned baselines and tower cache.
@@ -194,6 +194,125 @@ object Migrations {
         }
     }
 
+    val MIGRATION_10_11 = object : Migration(10, 11) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // Deduplicate existing cells rows by (mcc, mnc, lac_tac, cid) preserving
+            // MIN(first_seen), MAX(last_seen), and SUM(times_seen) before adding the unique index.
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS `cells_dedup_tmp` (
+                    `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    `cid` INTEGER NOT NULL,
+                    `lac_tac` INTEGER NOT NULL,
+                    `mcc` INTEGER NOT NULL,
+                    `mnc` INTEGER NOT NULL,
+                    `signal_strength` INTEGER NOT NULL,
+                    `network_type` TEXT NOT NULL,
+                    `latitude` REAL,
+                    `longitude` REAL,
+                    `first_seen` INTEGER NOT NULL,
+                    `last_seen` INTEGER NOT NULL,
+                    `times_seen` INTEGER NOT NULL,
+                    `earfcn` INTEGER NOT NULL DEFAULT 2147483647,
+                    `pci` INTEGER NOT NULL DEFAULT 2147483647
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                """
+                INSERT INTO `cells_dedup_tmp` (
+                    `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
+                    `latitude`, `longitude`, `first_seen`, `last_seen`, `times_seen`, `earfcn`, `pci`
+                )
+                SELECT
+                    c.`cid`,
+                    c.`lac_tac`,
+                    c.`mcc`,
+                    c.`mnc`,
+                    c.`signal_strength`,
+                    c.`network_type`,
+                    c.`latitude`,
+                    c.`longitude`,
+                    agg.`min_first_seen`,
+                    agg.`max_last_seen`,
+                    agg.`total_times_seen`,
+                    c.`earfcn`,
+                    c.`pci`
+                FROM `cells` c
+                INNER JOIN (
+                    SELECT
+                        `mcc`, `mnc`, `lac_tac`, `cid`,
+                        MAX(`id`) AS `keep_id`,
+                        MIN(`first_seen`) AS `min_first_seen`,
+                        MAX(`last_seen`) AS `max_last_seen`,
+                        SUM(`times_seen`) AS `total_times_seen`
+                    FROM `cells`
+                    GROUP BY `mcc`, `mnc`, `lac_tac`, `cid`
+                ) agg ON c.`id` = agg.`keep_id`
+                """.trimIndent()
+            )
+            db.execSQL("DELETE FROM `cells`")
+            db.execSQL(
+                """
+                INSERT INTO `cells` (
+                    `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
+                    `latitude`, `longitude`, `first_seen`, `last_seen`, `times_seen`, `earfcn`, `pci`
+                )
+                SELECT
+                    `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
+                    `latitude`, `longitude`, `first_seen`, `last_seen`, `times_seen`, `earfcn`, `pci`
+                FROM `cells_dedup_tmp`
+                """.trimIndent()
+            )
+            db.execSQL("DROP TABLE `cells_dedup_tmp`")
+
+            // cells indices
+            db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_cells_mcc_mnc_lac_cid` ON `cells` (`mcc`, `mnc`, `lac_tac`, `cid`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_cells_last_seen` ON `cells` (`last_seen`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_cells_cid` ON `cells` (`cid`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_cells_lac_tac` ON `cells` (`lac_tac`)")
+
+            // known_towers secondary index
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_known_towers_mcc_updated` ON `known_towers` (`mcc`, `updated`)")
+
+            // ble_devices indices
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_ble_devices_mac_address` ON `ble_devices` (`mac_address`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_ble_devices_advertising_data_hash` ON `ble_devices` (`advertising_data_hash`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_ble_devices_last_seen` ON `ble_devices` (`last_seen`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_ble_devices_is_tracker_type_last_seen` ON `ble_devices` (`is_tracker_type`, `last_seen`)")
+
+            // alerts indices
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alerts_timestamp` ON `alerts` (`timestamp`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alerts_acknowledged_timestamp` ON `alerts` (`acknowledged`, `timestamp`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alerts_cell_id` ON `alerts` (`cell_id`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alerts_severity_timestamp` ON `alerts` (`severity`, `timestamp`)")
+
+            // alert_feedback indices
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alert_feedback_alert_id` ON `alert_feedback` (`alert_id`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alert_feedback_threat_type_cell_id_feedback` ON `alert_feedback` (`threat_type`, `cell_id`, `feedback`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alert_feedback_threat_type_bssid_feedback` ON `alert_feedback` (`threat_type`, `bssid`, `feedback`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alert_feedback_threat_type_ssid_feedback` ON `alert_feedback` (`threat_type`, `ssid`, `feedback`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_alert_feedback_mcc_mnc_lac_cell_id` ON `alert_feedback` (`mcc`, `mnc`, `lac`, `cell_id`)")
+
+            // scans index
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_scans_timestamp` ON `scans` (`timestamp`)")
+
+            // estimated_tower_positions indices
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_estimated_tower_positions_mcc_mnc_lac_cid` ON `estimated_tower_positions` (`mcc`, `mnc`, `lac`, `cid`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_estimated_tower_positions_last_updated` ON `estimated_tower_positions` (`last_updated`)")
+
+            // trusted_networks indices
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_trusted_networks_bssid` ON `trusted_networks` (`bssid`)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_trusted_networks_ssid` ON `trusted_networks` (`ssid`)")
+
+            // baselines index
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_baselines_updated_at` ON `baselines` (`updated_at`)")
+
+            // wifi_bssid_sightings index
+            db.execSQL("CREATE INDEX IF NOT EXISTS `index_wifi_bssid_sightings_last_seen` ON `wifi_bssid_sightings` (`last_seen`)")
+        }
+    }
+
     /** All migrations, in order, for registration with the Room builder. */
     val ALL: Array<Migration> = arrayOf(
         MIGRATION_1_2,
@@ -204,6 +323,7 @@ object Migrations {
         MIGRATION_6_7,
         MIGRATION_7_8,
         MIGRATION_8_9,
-        MIGRATION_9_10
+        MIGRATION_9_10,
+        MIGRATION_10_11
     )
 }

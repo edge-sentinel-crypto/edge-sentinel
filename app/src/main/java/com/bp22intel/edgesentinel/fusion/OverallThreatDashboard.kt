@@ -69,20 +69,29 @@ class OverallThreatDashboard @Inject constructor(
         val score = ((maxCatScore * 0.5 + avgCatScore * 0.3 + threatCountFactor) * 10.0)
             .coerceIn(0.0, 10.0)
 
-        // Derive level FROM the score so they're always consistent
-        val derivedLevel = when {
+        // Derive level from score, then honor assessment.overallLevel so matched
+        // CRITICAL/HIGH FusionRules are never downgraded on the dashboard.
+        val scoreDerivedLevel = when {
             score >= 7.0 -> FusedThreatLevel.CRITICAL
             score >= 4.5 -> FusedThreatLevel.DANGEROUS
             score >= 2.0 -> FusedThreatLevel.ELEVATED
             else -> FusedThreatLevel.CLEAR
         }
+        val derivedLevel = if (assessment.overallLevel.ordinal_rank > scoreDerivedLevel.ordinal_rank) {
+            assessment.overallLevel
+        } else {
+            scoreDerivedLevel
+        }
 
         val scoreExplanation = when {
-            score < 1.0 -> "All sensors nominal. No threats detected."
-            score < 3.0 -> "Minor anomalies detected. Monitoring."
-            score < 5.0 -> "Suspicious signals from one or more sensors."
-            score < 7.0 -> "Multiple threat indicators active across sensors."
-            else -> "Critical threat indicators. Immediate attention recommended."
+            derivedLevel == FusedThreatLevel.CRITICAL || score >= 7.0 ->
+                "Critical threat indicators. Immediate attention recommended."
+            derivedLevel == FusedThreatLevel.DANGEROUS || score >= 5.0 ->
+                "Multiple threat indicators active across sensors."
+            derivedLevel == FusedThreatLevel.ELEVATED || score >= 3.0 ->
+                "Suspicious signals from one or more sensors."
+            score >= 1.0 -> "Minor anomalies detected. Monitoring."
+            else -> "All sensors nominal. No threats detected."
         }
 
         return DashboardPosture(

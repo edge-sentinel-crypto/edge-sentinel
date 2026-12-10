@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -41,14 +42,16 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.TrackChanges
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -60,11 +63,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,12 +82,15 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.bp22intel.edgesentinel.detection.geo.GeolocatedThreat
 import com.bp22intel.edgesentinel.detection.geo.HeatMapPoint
 import com.bp22intel.edgesentinel.domain.model.SensorCategory
@@ -111,75 +119,97 @@ fun ThreatMapScreen(
     onBack: () -> Unit = {},
     onNavigateToSweep: () -> Unit = {}
 ) {
-    val threats by viewModel.geolocatedThreats.collectAsState()
-    val userLocation by viewModel.userLocation.collectAsState()
-    val heatMapPoints by viewModel.heatMapPoints.collectAsState()
+    val threats by viewModel.geolocatedThreats.collectAsStateWithLifecycle()
+    val userLocation by viewModel.userLocation.collectAsStateWithLifecycle()
+    val heatMapPoints by viewModel.heatMapPoints.collectAsStateWithLifecycle()
     var selectedThreat by remember { mutableStateOf<GeolocatedThreat?>(null) }
-    var viewMode by remember { mutableStateOf(MapViewMode.RADAR) }
-    var heatMapEnabled by remember { mutableStateOf(false) }
+    var viewMode by rememberSaveable { mutableStateOf(MapViewMode.RADAR) }
+    var heatMapEnabled by rememberSaveable { mutableStateOf(false) }
 
-    // Network connectivity check for map mode
+    // Live network connectivity observer for map mode
     val context = LocalContext.current
-    val isNetworkAvailable = remember {
-        try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val caps = cm.getNetworkCapabilities(cm.activeNetwork)
-            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        } catch (_: Exception) { false }
-    }
-    
-    // Zoom: user-controllable range in meters (what the outer ring represents)
-    // Predefined zoom levels
-    val zoomLevels = remember { listOf(100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0) }
-    var zoomIndex by remember {
+    var isNetworkAvailable by remember {
         mutableStateOf(
-            // Start at auto-fit level based on threats
-            if (threats.isEmpty()) 2 // 500m default
-            else {
-                val farthest = threats.maxOfOrNull { it.accuracyMeters * 2 } ?: 500.0
-                zoomLevels.indexOfFirst { it >= farthest }.coerceAtLeast(0)
-            }
+            try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            } catch (_: Exception) { false }
         )
     }
+
+    DisposableEffect(context) {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                isNetworkAvailable = true
+            }
+            override fun onLost(network: Network) {
+                val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+                isNetworkAvailable =
+                    caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            }
+        }
+        try {
+            cm?.registerDefaultNetworkCallback(callback)
+        } catch (_: Exception) {
+            // Keep initial check value
+        }
+        onDispose {
+            try {
+                cm?.unregisterNetworkCallback(callback)
+            } catch (_: Exception) {
+                // Ignore if not registered
+            }
+        }
+    }
+
+    // Zoom: user-controllable range in meters (what the outer ring represents)
+    val zoomLevels = remember { listOf(100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0) }
+    var zoomIndex by rememberSaveable { mutableIntStateOf(2) }
     val maxDistance = zoomLevels[zoomIndex]
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        text = "THREAT MAP",
-                        color = StatusClear,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Column {
+                        Text(
+                            text = "THREAT MAP",
+                            color = StatusClear,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "${threats.size} contacts",
+                            color = TextSecondary,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                    ) {
                         Icon(
-                            imageVector = Icons.Default.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
                             tint = StatusClear
                         )
                     }
                 },
                 actions = {
-                    // View mode toggle
                     Row(
-                        modifier = Modifier.padding(end = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.padding(end = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(0.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${threats.size} contacts",
-                            color = TextSecondary,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
                         // Heat map toggle
                         IconButton(
                             onClick = { heatMapEnabled = !heatMapEnabled },
                             modifier = Modifier
-                                .size(36.dp)
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .background(
                                     if (heatMapEnabled) Color(0xFF3B82F6).copy(alpha = 0.2f)
                                     else Color.Transparent,
@@ -188,29 +218,29 @@ fun ThreatMapScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Layers,
-                                contentDescription = "Heat Map",
+                                contentDescription = "Toggle heat map",
                                 tint = if (heatMapEnabled) Color(0xFF3B82F6) else TextSecondary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
-                        // Sweep mode button
+                        // Sweep mode button (distinct TrackChanges icon)
                         IconButton(
                             onClick = onNavigateToSweep,
                             modifier = Modifier
-                                .size(36.dp)
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .background(Color.Transparent, CircleShape)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Radar,
+                                imageVector = Icons.Default.TrackChanges,
                                 contentDescription = "Sweep Mode",
-                                tint = Color(0xFF10B981),
-                                modifier = Modifier.size(20.dp)
+                                tint = StatusClear,
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                         IconButton(
                             onClick = { viewMode = MapViewMode.RADAR },
                             modifier = Modifier
-                                .size(36.dp)
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .background(
                                     if (viewMode == MapViewMode.RADAR) StatusClear.copy(alpha = 0.2f)
                                     else Color.Transparent,
@@ -221,13 +251,13 @@ fun ThreatMapScreen(
                                 imageVector = Icons.Default.Radar,
                                 contentDescription = "Radar View",
                                 tint = if (viewMode == MapViewMode.RADAR) StatusClear else TextSecondary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                         IconButton(
                             onClick = { viewMode = MapViewMode.MAP },
                             modifier = Modifier
-                                .size(36.dp)
+                                .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .background(
                                     if (viewMode == MapViewMode.MAP) StatusClear.copy(alpha = 0.2f)
                                     else Color.Transparent,
@@ -238,7 +268,7 @@ fun ThreatMapScreen(
                                 imageVector = Icons.Default.Map,
                                 contentDescription = "Map View",
                                 tint = if (viewMode == MapViewMode.MAP) StatusClear else TextSecondary,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(22.dp)
                             )
                         }
                     }
@@ -276,7 +306,7 @@ fun ThreatMapScreen(
                             onZoomOut = { if (zoomIndex < zoomLevels.size - 1) zoomIndex++ }
                         )
 
-                        // Zoom controls (radar only)
+                        // Zoom controls (radar only) with accessible 48dp touch targets
                         Column(
                             modifier = Modifier
                                 .align(Alignment.CenterEnd)
@@ -286,11 +316,16 @@ fun ThreatMapScreen(
                             IconButton(
                                 onClick = { if (zoomIndex > 0) zoomIndex-- },
                                 modifier = Modifier
-                                    .size(36.dp)
-                                    .background(Surface.copy(alpha = 0.8f), CircleShape)
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics { contentDescription = "Zoom in radar range" }
+                                    .background(Surface.copy(alpha = 0.85f), CircleShape)
                             ) {
-                                Text("+", color = StatusClear, fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "+",
+                                    color = StatusClear,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
                             }
                             Text(
                                 text = if (maxDistance >= 1000) "${(maxDistance/1000).toInt()}km" else "${maxDistance.toInt()}m",
@@ -301,11 +336,16 @@ fun ThreatMapScreen(
                             IconButton(
                                 onClick = { if (zoomIndex < zoomLevels.size - 1) zoomIndex++ },
                                 modifier = Modifier
-                                    .size(36.dp)
-                                    .background(Surface.copy(alpha = 0.8f), CircleShape)
+                                    .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics { contentDescription = "Zoom out radar range" }
+                                    .background(Surface.copy(alpha = 0.85f), CircleShape)
                             ) {
-                                Text("\u2212", color = StatusClear, fontWeight = FontWeight.Bold,
-                                    style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "-",
+                                    color = StatusClear,
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
                             }
                         }
 
@@ -410,16 +450,19 @@ private fun TacticalRadarCanvas(
         // Draw compass bearings
         drawCompassBearings(center, radius)
         
-        // Draw heat map points (behind everything else)
-        if (heatMapPoints.isNotEmpty()) {
+        // Draw heat map points (behind everything else) when user has a valid fix
+        val validFix = isValidCoordinate(userLocation.first, userLocation.second)
+        if (validFix && heatMapPoints.isNotEmpty()) {
             drawHeatMapOnRadar(heatMapPoints, center, radius, maxRangeMeters, userLocation)
         }
-        
+
         // Draw user position (pulsing center dot)
         drawUserPosition(center)
-        
+
         // Draw threats
-        drawThreats(threats, center, radius, maxRangeMeters, userLocation, onThreatClick)
+        if (validFix) {
+            drawThreats(threats, center, radius, maxRangeMeters, userLocation, onThreatClick)
+        }
         
         // Draw radar sweep
         drawRadarSweep(center, radius, sweepAngle)

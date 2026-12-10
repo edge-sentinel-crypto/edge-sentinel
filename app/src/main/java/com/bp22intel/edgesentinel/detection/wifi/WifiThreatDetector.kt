@@ -139,16 +139,22 @@ class WifiThreatDetector @Inject constructor(
             val involvedBssids = result.involvedAps.map { it.bssid }.toSet()
             val allBssidsTrusted = involvedBssids.isNotEmpty() && involvedBssids.all { it in trustedBssids }
 
+            val isSecurityDowngradeAnomaly = result.details.containsKey("security_mismatch") ||
+                result.details.containsKey("trusted_anomaly")
+
             when {
-                // All involved APs are trusted (by SSID or BSSID) — suppress entirely
-                allSsidsTrusted || allBssidsTrusted -> null
-                // Some involved APs are trusted — reduce score
+                // Only suppress if every involved BSSID is explicitly trusted
+                allBssidsTrusted -> null
+                // Preserve open+secured Evil Twin / security-downgrade threats on trusted SSIDs
+                allSsidsTrusted && !isSecurityDowngradeAnomaly -> null
+                isSecurityDowngradeAnomaly -> result
+                // Some involved APs are trusted - reduce score
                 involvedBssids.any { it in trustedBssids } ||
                     involvedSsids.any { it in trustedSsids } -> result.copy(
                     score = result.score * 0.5,
                     confidence = scoreToConfidence(result.score * 0.5)
                 )
-                // No trusted APs involved — keep as-is
+                // No trusted APs involved - keep as-is
                 else -> result
             }
         }

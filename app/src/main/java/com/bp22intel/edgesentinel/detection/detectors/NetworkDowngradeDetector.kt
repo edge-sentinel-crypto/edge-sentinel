@@ -77,9 +77,12 @@ class NetworkDowngradeDetector @Inject constructor() : ThreatDetector {
     @Volatile
     private var lastPositionTimestamp: Long = 0L
 
+    /** Guards access-order [knownCids] LRU map and mutable detector state across concurrent scans. */
+    private val stateLock = Any()
+
     /**
      * Known CIDs we've observed before (rolling set for "new CID" detection).
-     * Maps CID → first-seen timestamp.
+     * Maps CID -> first-seen timestamp.
      */
     private val knownCids = LinkedHashMap<Int, Long>(KNOWN_CID_CAPACITY, 0.75f, true)
 
@@ -153,8 +156,8 @@ class NetworkDowngradeDetector @Inject constructor() : ThreatDetector {
     override suspend fun analyze(
         cells: List<CellTower>,
         history: List<CellTower>
-    ): DetectionResult? {
-        if (cells.isEmpty()) return null
+    ): DetectionResult? = synchronized(stateLock) {
+        if (cells.isEmpty()) return@synchronized null
 
         val now = System.currentTimeMillis()
 
@@ -172,7 +175,7 @@ class NetworkDowngradeDetector @Inject constructor() : ThreatDetector {
         val servingRank = GENERATION_RANK[servingCell.networkType] ?: -1
 
         try {
-            return analyzeServingCell(cells, servingCell, servingRank, history, now)
+            analyzeServingCell(cells, servingCell, servingRank, history, now)
         } finally {
             // Update the last observed rank on EVERY scan so the next scan's
             // speed-of-downgrade check compares against fresh data.

@@ -32,6 +32,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -77,6 +78,9 @@ struct diag_log_mode_param {
 } __attribute__((packed));
 
 /* ---------- Module state ---------- */
+
+/* Mutex protecting g_diag_fd and g_read_buf across concurrent JNI calls */
+static pthread_mutex_t g_diag_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* File descriptor for /dev/diag; -1 when closed */
 static int g_diag_fd = -1;
@@ -131,20 +135,25 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeOpenDiag(
     JNIEnv *env __attribute__((unused)),
     jobject thiz __attribute__((unused)))
 {
+    pthread_mutex_lock(&g_diag_mutex);
+
     if (g_diag_fd >= 0) {
-        LOGW("openDiag: already open (fd=%d)", g_diag_fd);
-        return g_diag_fd;
+        int existing = g_diag_fd;
+        LOGW("openDiag: already open (fd=%d)", existing);
+        pthread_mutex_unlock(&g_diag_mutex);
+        return existing;
     }
 
     int fd = open("/dev/diag", O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         int err = errno;
-        LOGE("openDiag: open failed — %s", strerror(err));
+        LOGE("openDiag: open failed - %s", strerror(err));
+        pthread_mutex_unlock(&g_diag_mutex);
         return -err;
     }
 
     /*
-     * Switch to memory-device mode.  Try the simple integer form first
+     * Switch to memory-device mode. Try the simple integer form first
      * (works on older kernels), then fall back to the struct form.
      */
     int rc = ioctl(fd, DIAG_IOCTL_SWITCH_LOGGING, DIAG_MODE_MEMORY_DEVICE);
@@ -152,47 +161,52 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeOpenDiag(
         int first_err = errno;
 
         struct diag_log_mode_param param = {
-            .req_mode       = DIAG_MODE_MEMORY_DEVICE,
+            .req_mode        = DIAG_MODE_MEMORY_DEVICE,
             .peripheral_mask = 0,
             .mode_param      = 1
         };
         rc = ioctl(fd, DIAG_IOCTL_SWITCH_LOGGING, &param);
 
         if (rc < 0) {
-            LOGE("openDiag: SWITCH_LOGGING ioctl failed — int: %s, struct: %s",
-                 strerror(first_err), strerror(errno));
+            int second_err = errno;
+            LOGE("openDiag: SWITCH_LOGGING ioctl failed - int: %s, struct: %s",
+                 strerror(first_err), strerror(second_err));
             close(fd);
-            return -errno;
+            pthread_mutex_unlock(&g_diag_mutex);
+            return -second_err;
         }
     }
 
     g_diag_fd = fd;
     LOGI("openDiag: success (fd=%d)", g_diag_fd);
-    return g_diag_fd;
+    pthread_mutex_unlock(&g_diag_mutex);
+    return fd;
 }
 
 /* =======================================================================
  * JNI: nativeCloseDiag
  *
- * Closes the DIAG device.  Safe to call when not open.
+ * Closes the DIAG device. Safe to call when not open.
  * ======================================================================= */
 JNIEXPORT void JNICALL
 Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeCloseDiag(
     JNIEnv *env __attribute__((unused)),
     jobject thiz __attribute__((unused)))
 {
+    pthread_mutex_lock(&g_diag_mutex);
     if (g_diag_fd >= 0) {
         LOGI("closeDiag: closing fd=%d", g_diag_fd);
         close(g_diag_fd);
         g_diag_fd = -1;
     }
+    pthread_mutex_unlock(&g_diag_mutex);
 }
 
 /* =======================================================================
  * JNI: nativeReadDiag
  *
  * Performs a blocking read on /dev/diag and returns raw bytes to the
- * caller.  The Qualcomm DIAG device produces frames in the format:
+ * caller. The Qualcomm DIAG device produces frames in the format:
  *
  *   [type:u32] [count:u32] [length:u32] [payload ...] ...
  *
@@ -207,32 +221,40 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeReadDiag(
     JNIEnv *env,
     jobject thiz __attribute__((unused)))
 {
+    pthread_mutex_lock(&g_diag_mutex);
+
     if (g_diag_fd < 0) {
+        pthread_mutex_unlock(&g_diag_mutex);
         return NULL;
     }
 
     ssize_t n = read(g_diag_fd, g_read_buf, READ_BUF_CAPACITY);
 
     if (n == 0) {
-        /* Interrupted / empty — return zero-length array, not null */
+        pthread_mutex_unlock(&g_diag_mutex);
+        /* Interrupted / empty - return zero-length array, not null */
         return (*env)->NewByteArray(env, 0);
     }
 
     if (n < 0) {
-        LOGE("readDiag: error — %s", strerror(errno));
+        int err = errno;
+        LOGE("readDiag: error - %s", strerror(err));
+        pthread_mutex_unlock(&g_diag_mutex);
         return NULL;
     }
 
     if (n == READ_BUF_CAPACITY) {
-        LOGW("readDiag: buffer full — possible truncation");
+        LOGW("readDiag: buffer full - possible truncation");
     }
 
     jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
     if (out == NULL) {
+        pthread_mutex_unlock(&g_diag_mutex);
         return NULL;  /* JVM OOM */
     }
 
     (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)g_read_buf);
+    pthread_mutex_unlock(&g_diag_mutex);
     return out;
 }
 
@@ -240,7 +262,7 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeReadDiag(
  * JNI: nativeWriteDiag
  *
  * Sends a pre-framed command to /dev/diag (e.g. log-mask configuration,
- * extended message configuration, or event-mask setup).  The Kotlin
+ * extended message configuration, or event-mask setup). The Kotlin
  * layer is responsible for constructing valid DIAG command frames.
  *
  * @param data  byte[] containing the command to send
@@ -252,8 +274,8 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeWriteDiag(
     jobject thiz __attribute__((unused)),
     jbyteArray data)
 {
-    if (g_diag_fd < 0) {
-        return -EBADF;
+    if (data == NULL) {
+        return -EINVAL;
     }
 
     jsize len = (*env)->GetArrayLength(env, data);
@@ -266,13 +288,21 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeWriteDiag(
         return -ENOMEM;
     }
 
+    pthread_mutex_lock(&g_diag_mutex);
+    if (g_diag_fd < 0) {
+        pthread_mutex_unlock(&g_diag_mutex);
+        (*env)->ReleaseByteArrayElements(env, data, buf, JNI_ABORT);
+        return -EBADF;
+    }
+
     ssize_t written = write(g_diag_fd, buf, (size_t)len);
+    int err = (written < 0) ? errno : 0;
+    pthread_mutex_unlock(&g_diag_mutex);
 
     (*env)->ReleaseByteArrayElements(env, data, buf, JNI_ABORT);
 
     if (written < 0) {
-        int err = errno;
-        LOGE("writeDiag: error — %s", strerror(err));
+        LOGE("writeDiag: error - %s", strerror(err));
         return -err;
     }
 
@@ -289,5 +319,8 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeIsOpen(
     JNIEnv *env __attribute__((unused)),
     jobject thiz __attribute__((unused)))
 {
-    return (g_diag_fd >= 0) ? JNI_TRUE : JNI_FALSE;
+    pthread_mutex_lock(&g_diag_mutex);
+    jboolean is_open = (g_diag_fd >= 0) ? JNI_TRUE : JNI_FALSE;
+    pthread_mutex_unlock(&g_diag_mutex);
+    return is_open;
 }
