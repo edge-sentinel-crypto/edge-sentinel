@@ -1,3 +1,4 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.util.Properties
 import java.util.zip.GZIPOutputStream
 
@@ -9,69 +10,99 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-// Release signing credentials are loaded from an untracked keystore.properties
-// file or environment variables. Nothing is hardcoded. If no credentials are
-// present the release signing config is left unconfigured and release builds
-// fall back to unsigned output rather than embedding a burned key.
+// Never combine credentials from two sources or silently sign with a template.
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties().apply {
-    if (keystorePropsFile.exists()) {
-        keystorePropsFile.inputStream().use { load(it) }
+    if (keystorePropsFile.isFile) keystorePropsFile.inputStream().use { load(it) }
+}
+val signingEnv = mapOf(
+    "storeFile" to providers.environmentVariable("EDGE_SENTINEL_STORE_FILE").orNull,
+    "storePassword" to providers.environmentVariable("EDGE_SENTINEL_STORE_PASSWORD").orNull,
+    "keyAlias" to providers.environmentVariable("EDGE_SENTINEL_KEY_ALIAS").orNull,
+    "keyPassword" to providers.environmentVariable("EDGE_SENTINEL_KEY_PASSWORD").orNull,
+)
+val envPresent = signingEnv.values.any { it != null }
+val signingRequested = envPresent || keystorePropsFile.exists()
+val credentials = if (envPresent) signingEnv else signingEnv.keys.associateWith { keystoreProps.getProperty(it) }
+val signingTemplate = Properties().apply {
+    rootProject.file("keystore.properties.template").inputStream().use { load(it) }
+}
+fun isPlaceholder(value: String?): Boolean {
+    if (value.isNullOrBlank()) return true
+    val normalized = value.trim().lowercase().filter { it.isLetterOrDigit() }
+    return normalized.startsWith("changeme") || normalized.startsWith("replaceme") ||
+        normalized.startsWith("your") || normalized.contains("placeholder") ||
+        normalized in setOf("password", "password123", "example", "todo", "androiddebugkey") ||
+        value.contains("/path/to/") || value.startsWith("<") || value.startsWith("$" + "{")
+}
+val hasReleaseSigning = signingRequested && !(envPresent && keystorePropsFile.exists()) &&
+    credentials.all { (key, value) -> !isPlaceholder(value) && value != signingTemplate.getProperty(key) } &&
+    file(credentials.getValue("storeFile")!!).isFile
+val requireReleaseSigning = providers.gradleProperty("requireReleaseSigning").map { it.toBooleanStrict() }.orElse(false)
+val validateReleaseCredentials by tasks.registering {
+    val signed = hasReleaseSigning
+    val supplied = signingRequested
+    val required = requireReleaseSigning
+    doLast {
+        check(signed || (!supplied && !required.get())) {
+            "Release signing requires a complete, non-placeholder credential set from exactly one source and an existing store."
+        }
+        if (!signed) logger.lifecycle("Edge Sentinel: unsigned development release only.")
     }
 }
-fun signingValue(propKey: String, envKey: String): String? =
-    (keystoreProps.getProperty(propKey) ?: System.getenv(envKey))?.takeIf { it.isNotBlank() }
-val releaseStoreFilePath = signingValue("storeFile", "EDGE_SENTINEL_STORE_FILE")
-val releaseStorePassword = signingValue("storePassword", "EDGE_SENTINEL_STORE_PASSWORD")
-val releaseKeyAlias = signingValue("keyAlias", "EDGE_SENTINEL_KEY_ALIAS")
-val releaseKeyPassword = signingValue("keyPassword", "EDGE_SENTINEL_KEY_PASSWORD")
-val hasReleaseSigning = releaseStoreFilePath != null && releaseStorePassword != null &&
-    releaseKeyAlias != null && releaseKeyPassword != null &&
-    file(releaseStoreFilePath!!).exists()
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(validateReleaseCredentials) }
 
-// AAPT automatically expands a source asset ending in .gz and strips that suffix.
-// Wrap each tower database in one build-time gzip layer so AAPT removes only the
-// outer layer and packages the original gzip bytes under the required .csv.gz name.
-val towerAssetSources = fileTree("src/main/assets") { include("*.csv.gz") }
-val generatedTowerAssetsDir = layout.buildDirectory.dir("generated/towerAssets")
-val prepareTowerAssets by tasks.registering {
-    inputs.files(towerAssetSources)
-    outputs.dir(generatedTowerAssetsDir)
-    doLast {
-        val outputDir = generatedTowerAssetsDir.get().asFile
-        outputDir.deleteRecursively()
-        outputDir.mkdirs()
-        towerAssetSources.files.forEach { source ->
-            val output = outputDir.resolve("${source.name}.gz")
-            GZIPOutputStream(output.outputStream().buffered()).use { gzip ->
-                source.inputStream().buffered().use { input -> input.copyTo(gzip) }
+// AAPT removes one gzip layer and the final .gz suffix. Preserve both the
+// original compressed tower bytes and all unrelated assets, including notices.
+abstract class PrepareAppAssets : DefaultTask() {
+    @get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sourceDir: DirectoryProperty
+    @get:InputFile @get:PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract val notices: RegularFileProperty
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+
+    @TaskAction fun prepare() {
+        val sourceRoot = sourceDir.get().asFile
+        val outputRoot = outputDir.get().asFile
+        outputRoot.deleteRecursively()
+        outputRoot.mkdirs()
+        sourceRoot.walkTopDown().filter { it.isFile }.forEach { source ->
+            val relative = source.relativeTo(sourceRoot).path
+            val output = outputRoot.resolve(relative)
+            output.parentFile.mkdirs()
+            if (relative.endsWith(".csv.gz")) {
+                GZIPOutputStream(outputRoot.resolve("$relative.gz").outputStream().buffered()).use { gzip ->
+                    source.inputStream().buffered().use { it.copyTo(gzip) }
+                }
+            } else {
+                source.copyTo(output)
             }
         }
+        val notice = notices.get().asFile
+        notice.copyTo(outputRoot.resolve(notice.name))
     }
 }
 
-tasks.matching {
-    (it.name.startsWith("merge") && it.name.endsWith("Assets")) ||
-        it.name.startsWith("lintAnalyze") ||
-        it.name.startsWith("lintVitalAnalyze") ||
-        (it.name.startsWith("generate") && it.name.endsWith("LintReportModel")) ||
-        (it.name.startsWith("generate") && it.name.endsWith("LintVitalReportModel")) ||
-        it.name.startsWith("lintReport") ||
-        it.name.startsWith("lintVitalReport")
-}.configureEach {
-    dependsOn(prepareTowerAssets)
+androidComponents.onVariants { variant ->
+    val prepareAssets = tasks.register<PrepareAppAssets>("prepare${variant.name.replaceFirstChar { it.uppercase() }}AppAssets") {
+        sourceDir.set(layout.projectDirectory.dir("src/main/assets"))
+        notices.set(rootProject.layout.projectDirectory.file("THIRD_PARTY_NOTICES.md"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(prepareAssets, PrepareAppAssets::outputDir)
 }
 
 android {
     namespace = "com.bp22intel.edgesentinel"
-    compileSdk = 35
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
+    ndkVersion = "28.2.13676358"
 
     defaultConfig {
         applicationId = "com.bp22intel.edgesentinel"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 100
-        versionName = "2.0.100"
+        targetSdk = 36
+        versionCode = 101
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -88,7 +119,6 @@ android {
         // Native DIAG helper build
         externalNativeBuild {
             cmake {
-                cppFlags += ""
                 arguments += "-DANDROID_STL=none"
             }
         }
@@ -105,10 +135,10 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseStoreFilePath!!)
-                storePassword = releaseStorePassword
-                keyAlias = releaseKeyAlias
-                keyPassword = releaseKeyPassword
+                storeFile = file(credentials.getValue("storeFile")!!)
+                storePassword = credentials["storePassword"]
+                keyAlias = credentials["keyAlias"]
+                keyPassword = credentials["keyPassword"]
             }
         }
     }
@@ -122,8 +152,6 @@ android {
             // signed manually with a rotated key before any distribution.
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
-            } else {
-                logger.warn("Edge Sentinel: no release signing credentials found; release build will be UNSIGNED. Provide keystore.properties or EDGE_SENTINEL_* env vars.")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -142,20 +170,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-        freeCompilerArgs += listOf(
-            "-opt-in=androidx.compose.material3.ExperimentalMaterial3Api"
-        )
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
     }
 
     sourceSets {
-        getByName("main").assets.setSrcDirs(listOf(generatedTowerAssetsDir))
+        getByName("main").assets.setSrcDirs(emptyList<File>())
+        getByName("androidTest").assets.srcDir(layout.projectDirectory.dir("schemas"))
     }
 
     androidResources {
@@ -163,6 +185,11 @@ android {
         // them and strips .gz, while TowerDatabaseManager opens the .gz names.
         noCompress += "gz"
     }
+}
+
+kotlin.compilerOptions {
+    jvmTarget.set(JvmTarget.JVM_17)
+    optIn.add("androidx.compose.material3.ExperimentalMaterial3Api")
 }
 
 dependencies {
@@ -200,8 +227,10 @@ dependencies {
     // Room - Local Database
     implementation(libs.room.runtime)
     implementation(libs.room.ktx)
-    implementation("androidx.sqlite:sqlite:2.4.0")
-    implementation("androidx.sqlite:sqlite-framework:2.4.0")
+    implementation(libs.sqlite.core)
+    implementation(libs.sqlite.framework)
+    implementation(libs.sqlite.ktx)
+    implementation(libs.sqlcipher.android)
     ksp(libs.room.compiler)
 
     // WorkManager - Background Processing
@@ -220,11 +249,14 @@ dependencies {
     implementation(libs.glance.material3)
 
     // OpenStreetMap (osmdroid) - Threat Map view
-    implementation("org.osmdroid:osmdroid-android:6.1.18")
+    implementation(libs.osmdroid.android)
 
     // Testing
+    // Host-only SQL/JSON execution. Never package the JDBC driver in Android artifacts.
+    testRuntimeOnly(libs.sqlite.jdbc)
+    testImplementation(libs.jvm.json)
     testImplementation(libs.junit)
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    testImplementation(libs.coroutines.test)
     androidTestImplementation(libs.test.ext.junit)
     androidTestImplementation(libs.espresso.core)
     androidTestImplementation(libs.compose.ui.test.junit4)

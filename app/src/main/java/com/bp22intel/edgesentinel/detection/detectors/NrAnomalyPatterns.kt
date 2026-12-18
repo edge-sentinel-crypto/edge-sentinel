@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.detection.detectors
+
+import com.bp22intel.edgesentinel.sensor.usableRadio
 
 import com.bp22intel.edgesentinel.domain.model.CellTower
 import com.bp22intel.edgesentinel.domain.model.NetworkType
@@ -46,10 +48,10 @@ object NrAnomalyPatterns {
 
     // --- NR-ARFCN frequency band boundaries ---
 
-    /** Sub-6 GHz NR-ARFCN range (FR1): 0–599999. */
+    /** Sub-6 GHz NR-ARFCN range (FR1): 0-599999. */
     const val FR1_ARFCN_MAX = 599_999
 
-    /** mmWave NR-ARFCN range (FR2): 600000–2016666. */
+    /** mmWave NR-ARFCN range (FR2): 600000-2016666. */
     const val FR2_ARFCN_MIN = 600_000
 
     /**
@@ -70,11 +72,11 @@ object NrAnomalyPatterns {
     ): Map<String, String> {
         val indicators = mutableMapOf<String, String>()
         val knownNrCids = history
-            .filter { it.networkType == NetworkType.NR }
-            .map { it.cid }
+            .filter { it.networkType == NetworkType.NR && it.usableRadio() }
+            .map { it.identity }
             .toSet()
 
-        for (cell in nrCells) {
+        for (cell in nrCells.filter { it.usableRadio() }) {
             // Fake gNodeB: abnormally strong signal
             if (cell.signalStrength > SUSPICIOUS_NR_SIGNAL_DBM) {
                 indicators["nr_strong_signal_${cell.cid}"] =
@@ -82,26 +84,9 @@ object NrAnomalyPatterns {
             }
 
             // Fake gNodeB: unknown NCI
-            if (knownNrCids.isNotEmpty() && cell.cid !in knownNrCids) {
+            if (knownNrCids.isNotEmpty() && cell.identity !in knownNrCids) {
                 indicators["nr_unknown_nci_${cell.cid}"] =
                     "NR cell NCI ${cell.cid} not found in observation history (${knownNrCids.size} known NR cells)"
-            }
-        }
-
-        // Fake gNodeB: isolated NR cell (no NR neighbors)
-        val nrCount = allCells.count { it.networkType == NetworkType.NR }
-        if (nrCells.isNotEmpty() && nrCount == 1 && history.isNotEmpty()) {
-            val avgHistoricalNrNeighbors = history
-                .filter { it.networkType == NetworkType.NR }
-                .groupBy { it.lacTac }
-                .values
-                .map { it.size }
-                .average()
-                .takeIf { !it.isNaN() } ?: 0.0
-
-            if (avgHistoricalNrNeighbors > MIN_EXPECTED_NR_NEIGHBORS) {
-                indicators["nr_missing_neighbors"] =
-                    "Only 1 NR cell visible; historical average is %.1f per TAC".format(avgHistoricalNrNeighbors)
             }
         }
 
@@ -109,7 +94,7 @@ object NrAnomalyPatterns {
     }
 
     /**
-     * Detect NR downgrade attacks — forced transitions from NR to lower generations.
+     * Detect NR downgrade attacks - forced transitions from NR to lower generations.
      *
      * Attack patterns:
      * - NR → LTE → 3G (progressive downgrade to weaker security)
@@ -126,32 +111,14 @@ object NrAnomalyPatterns {
     ): Map<String, String> {
         val indicators = mutableMapOf<String, String>()
 
-        val hasNrNow = currentCells.any { it.networkType == NetworkType.NR }
-        val hadNrRecently = recentHistory.any { it.networkType == NetworkType.NR }
-
-        if (!hasNrNow && hadNrRecently) {
-            val currentBest = currentCells
-                .maxByOrNull { generationRank(it.networkType) }
-                ?.networkType ?: NetworkType.UNKNOWN
-
-            val fallbackGen = currentBest.generation
-            indicators["nr_to_${currentBest.name.lowercase()}_fallback"] =
-                "NR connection lost; currently on $fallbackGen — possible NR downgrade attack"
-
-            // Check for progressive downgrade (NR → LTE → 3G/2G within window)
-            val sortedHistory = recentHistory.sortedBy { it.lastSeen }
-            val generationSequence = sortedHistory
-                .map { it.networkType }
-                .distinct()
-
-            if (generationSequence.size >= 3) {
-                val ranks = generationSequence.map { generationRank(it) }
-                val isProgressive = ranks.zipWithNext().all { (a, b) -> b <= a }
-                if (isProgressive && ranks.first() > ranks.last()) {
-                    indicators["nr_progressive_downgrade"] =
-                        "Progressive downgrade detected: ${generationSequence.joinToString(" → ") { it.generation }}"
-                }
-            }
+        val current = currentCells.singleOrNull { it.isRegistered && it.usableRadio() } ?: return indicators
+        val previous = recentHistory.filter { it.isRegistered && it.usableRadio() &&
+            it.mcc == current.mcc && it.mnc == current.mnc && current.lastSeen - it.lastSeen in 1..DOWNGRADE_DETECTION_WINDOW_MS
+        }.maxByOrNull { it.lastSeen } ?: return indicators
+        if (previous.networkType == NetworkType.NR && current.networkType != NetworkType.NR) {
+            indicators["nr_to_${current.radio.lowercase()}_fallback"] = "Serving NR changed to ${current.radio}"
+            indicators["from5G"] = "true"
+            indicators["toNetwork"] = current.networkType.name
         }
 
         return indicators
@@ -181,12 +148,14 @@ object NrAnomalyPatterns {
         val now = System.currentTimeMillis()
 
         // Detect rapid NR cell changes (possible forced reselection)
-        val recentNrCells = recentHistory.filter {
+        val sequence = recentHistory.filter { it.isRegistered && it.usableRadio() && now - it.lastSeen in 0..RAPID_CHANGE_WINDOW_MS }
+            .groupBy { it.lastSeen }.values.mapNotNull { it.singleOrNull() }
+        val recentNrCells = sequence.filter {
             it.networkType == NetworkType.NR &&
                 (now - it.lastSeen) < RAPID_CHANGE_WINDOW_MS
         }
 
-        val distinctRecentNrCids = recentNrCells.map { it.cid }.distinct()
+        val distinctRecentNrCids = recentNrCells.map { it.identity }.distinct()
         if (distinctRecentNrCids.size > MAX_NR_CELL_CHANGES_IN_WINDOW) {
             indicators["nr_rapid_reselection"] =
                 "${distinctRecentNrCids.size} distinct NR cells in ${RAPID_CHANGE_WINDOW_MS / 1000}s window " +
@@ -194,7 +163,7 @@ object NrAnomalyPatterns {
         }
 
         // Detect NR → LTE oscillation (jamming indicator)
-        val recentAll = recentHistory
+        val recentAll = sequence
             .filter { (now - it.lastSeen) < RAPID_CHANGE_WINDOW_MS }
             .sortedBy { it.lastSeen }
 
@@ -210,7 +179,7 @@ object NrAnomalyPatterns {
 
         if (oscillations >= 3) {
             indicators["nr_lte_oscillation"] =
-                "$oscillations NR↔LTE oscillations in ${RAPID_CHANGE_WINDOW_MS / 1000}s — possible NR jamming"
+                "$oscillations NR↔LTE oscillations in ${RAPID_CHANGE_WINDOW_MS / 1000}s - possible NR jamming"
         }
 
         return indicators
@@ -237,8 +206,8 @@ object NrAnomalyPatterns {
 
         if (nrCells.isEmpty()) return indicators
 
-        val registeredNr = nrCells.firstOrNull()
-        val nrNeighbors = nrCells.drop(1)
+        val registeredNr = nrCells.singleOrNull { it.isRegistered && it.usableRadio() }
+        val nrNeighbors = nrCells.filter { !it.isRegistered && it.usableRadio() }
 
         // Check if registered on a weaker cell when stronger NR neighbor exists
         if (registeredNr != null && nrNeighbors.isNotEmpty()) {
@@ -250,16 +219,6 @@ object NrAnomalyPatterns {
                 indicators["nr_weak_cell_selection"] =
                     "Registered on NR cell ${registeredNr.cid} at ${registeredNr.signalStrength} dBm " +
                         "while stronger NR cell ${strongerNeighbor.cid} at ${strongerNeighbor.signalStrength} dBm is available"
-            }
-        }
-
-        // Check for NR cell with very short observation duration
-        val now = System.currentTimeMillis()
-        for (cell in nrCells) {
-            val duration = now - cell.firstSeen
-            if (duration > 0 && duration < 15_000 && cell.timesSeen <= 1) {
-                indicators["nr_short_duration_${cell.cid}"] =
-                    "NR cell ${cell.cid} observed for only ${duration / 1000}s — possible cell spoofing"
             }
         }
 
@@ -283,10 +242,10 @@ object NrAnomalyPatterns {
     ): Map<String, String> {
         val indicators = mutableMapOf<String, String>()
 
-        for (cell in nrCells) {
+        for (cell in nrCells.filter { it.usableRadio() }) {
             // Check for rapid signal strength change vs history
             val previousObservation = nrHistory
-                .filter { it.cid == cell.cid }
+                .filter { it.identity == cell.identity && it.usableRadio() && it.lastSeen < cell.lastSeen }
                 .maxByOrNull { it.lastSeen }
 
             if (previousObservation != null) {
@@ -307,7 +266,8 @@ object NrAnomalyPatterns {
 
         // Check for suspiciously uniform signal levels across NR cells
         if (nrCells.size >= 3) {
-            val signals = nrCells.map { it.signalStrength }
+            val signals = nrCells.filter { it.usableRadio() }.map { it.signalStrength }
+            if (signals.size < 3) return indicators
             val spread = signals.max() - signals.min()
             if (spread < 3) {
                 indicators["nr_uniform_signals"] =

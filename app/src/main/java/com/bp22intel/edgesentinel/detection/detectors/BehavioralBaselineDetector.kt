@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.detection.detectors
+
+import com.bp22intel.edgesentinel.sensor.usableRadio
 
 import com.bp22intel.edgesentinel.data.local.dao.KnownTowerDao
 import com.bp22intel.edgesentinel.domain.model.CellTower
@@ -26,7 +28,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Detects behavioural anomalies on KNOWN towers — towers that exist in our
+ * Detects behavioural anomalies on KNOWN towers - towers that exist in our
  * database but have started acting differently from their established baseline.
  *
  * This is the most sophisticated IMSI-catcher detection vector. Attackers
@@ -35,22 +37,20 @@ import kotlin.math.sqrt
  * has changed.
  *
  * Checks performed:
- *   1. **Band / frequency change** — CID broadcasting on a new EARFCN / band.
- *   2. **Signal strength anomaly** — RSRP deviates > 2σ from learned mean.
- *   3. **Geographic displacement** — signal implies tower is much closer than DB says.
- *   4. **Duplicate CID** — same CID in both serving and neighbor list, or same CID
- *      with different PCI values in a single scan.
- *   5. **Timing-Advance inconsistency** — TA-derived distance vs DB-known distance.
- *   6. **Neighbour list inconsistency** — Jaccard similarity of neighbour set drops.
- *   7. **LAC/TAC change** — CID appears under a TAC never observed before.
+ *   1. **Band / frequency change** - CID broadcasting on a new EARFCN / band.
+ *   2. **Signal strength anomaly** - RSRP deviates > 2σ from learned mean.
+ *   3. **Geographic displacement** - signal implies tower is much closer than DB says.
+ *   4. **Duplicate CID** - conflicting PCIs for the same full identity and channel.
+ *   6. **Neighbour list inconsistency** - Jaccard similarity of neighbour set drops.
+ *   7. **LAC/TAC change** - CID appears under a TAC never observed before.
  *
  * All baselines are maintained in-memory (singleton lifetime) with LRU + stale
  * eviction. No external dependencies; fully offline.
  *
  * Research backing:
- *   - SeaGlass (UW, PETS 2017) — baseline comparison methodology
- *   - CellGuard (Arnold et al., RAID 2024) — known-tower verification
- *   - FBS-Radar (Li et al., NDSS 2017) — neighbour & frequency analysis
+ *   - SeaGlass (UW, PETS 2017) - baseline comparison methodology
+ *   - CellGuard (Arnold et al., RAID 2024) - known-tower verification
+ *   - FBS-Radar (Li et al., NDSS 2017) - neighbour & frequency analysis
  */
 @Singleton
 class BehavioralBaselineDetector @Inject constructor(
@@ -95,22 +95,23 @@ class BehavioralBaselineDetector @Inject constructor(
     }
 
     // ════════════════════════════════════════════════════════════════════
-    //  Internal state — survives across scans within the process
+    //  Internal state - survives across scans within the process
     // ════════════════════════════════════════════════════════════════════
 
     /** Per-tower baseline entry. */
     private data class TowerBaseline(
-        val cid: Int,
+        val cid: Long,
         val mcc: Int,
         val mnc: Int,
         val lacTac: Int,
         var observedEarfcns: MutableSet<Int> = mutableSetOf(),
         var observedTacs: MutableSet<Int> = mutableSetOf(),
         var observedPcis: MutableSet<Int> = mutableSetOf(),
-        var observedNeighborCids: MutableSet<Int> = mutableSetOf(),
+        var observedNeighborCids: MutableSet<RadioKey> = mutableSetOf(),
         val signalSamples: RingBuffer = RingBuffer(SIGNAL_RING_SIZE),
         var observationCount: Int = 0,
-        var lastSeenMs: Long = System.currentTimeMillis()
+        var lastSeenMs: Long = System.currentTimeMillis(),
+        var latestCapture: Long = Long.MIN_VALUE
     )
 
     /** Simple ring-buffer for signal strength samples. */
@@ -154,19 +155,16 @@ class BehavioralBaselineDetector @Inject constructor(
     private val stateMutex = Mutex()
 
     /**
-     * Baselines keyed by composite key: (mcc, mnc, cid) packed into Long.
+     * Baselines keyed by composite key: (mcc, mnc, cid) including radio.
      * Using [LinkedHashMap] with access-order for LRU eviction.
      */
-    private val baselines: LinkedHashMap<Long, TowerBaseline> =
-        object : LinkedHashMap<Long, TowerBaseline>(256, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, TowerBaseline>?): Boolean {
+    private data class RadioKey(val subscriptionId: Int, val mcc: Int, val mnc: Int, val radio: String, val cid: Long)
+    private val baselines: LinkedHashMap<RadioKey, TowerBaseline> =
+        object : LinkedHashMap<RadioKey, TowerBaseline>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<RadioKey, TowerBaseline>?): Boolean {
                 return size > MAX_TRACKED_CIDS
             }
         }
-
-    /** Compose a unique key from MCC, MNC, CID. */
-    private fun compositeKey(mcc: Int, mnc: Int, cid: Int): Long =
-        (mcc.toLong() shl 40) or (mnc.toLong() shl 20) or cid.toLong()
 
     // ════════════════════════════════════════════════════════════════════
     //  Main analysis
@@ -175,7 +173,10 @@ class BehavioralBaselineDetector @Inject constructor(
     override suspend fun analyze(
         cells: List<CellTower>,
         history: List<CellTower>
-    ): DetectionResult? = stateMutex.withLock {
+    ): DetectionResult? = analyzeForSubscription(cells, -1)
+
+    internal suspend fun analyzeForSubscription(cells: List<CellTower>, subscriptionId: Int): DetectionResult? = stateMutex.withLock {
+        fun CellTower.radioKey() = RadioKey(subscriptionId, mcc, mnc, radio, cid)
         if (cells.isEmpty()) return@withLock null
 
         val now = System.currentTimeMillis()
@@ -184,19 +185,19 @@ class BehavioralBaselineDetector @Inject constructor(
         val indicators = mutableMapOf<String, String>()
         var totalScore = 0.0
 
-        // Build a CID → CellTower map for the current scan (for duplicate detection)
-        val currentCidMap = mutableMapOf<Int, MutableList<CellTower>>()
-        for (cell in cells) {
-            currentCidMap.getOrPut(cell.cid) { mutableListOf() }.add(cell)
+        val valid = cells.filter { it.usableRadio() && now - it.lastSeen in 0..60_000 }
+        val groups = valid.groupBy { it.identity to it.earfcn }
+        for ((key, group) in groups) {
+            val pcis = group.map { it.pci }.filter { it in 0 until UNAVAILABLE }.distinct()
+            if (pcis.size > 1) {
+                totalScore += 5.0
+                indicators["duplicate_cid_pci_${key.first.key}:${key.second}"] = "Conflicting PCIs: ${pcis.joinToString()}"
+            }
         }
-
-        // Build neighbour CID set (non-serving cells) for neighbour consistency check
-        // Heuristic: the first cell is typically the serving cell; rest are neighbours.
-        val servingCid = cells.firstOrNull()?.cid
-        val neighborCids = cells.filter { it.cid != servingCid }.map { it.cid }.toSet()
-
-        for (cell in cells) {
-            val key = compositeKey(cell.mcc, cell.mnc, cell.cid)
+        val serving = valid.singleOrNull { it.isRegistered }?.radioKey()
+        val neighborCids = valid.filterNot { it.isRegistered }.map { it.radioKey() }.toSet()
+        for (cell in valid.distinctBy { it.radioKey() }) {
+            val key = cell.radioKey()
             val baseline = baselines.getOrPut(key) {
                 TowerBaseline(
                     cid = cell.cid,
@@ -206,7 +207,11 @@ class BehavioralBaselineDetector @Inject constructor(
                 )
             }
 
+            if (cell.lastSeen <= baseline.latestCapture) continue
+            baseline.latestCapture = cell.lastSeen
             val isBaseMature = baseline.observationCount >= MIN_OBSERVATIONS
+            val mean = if (isBaseMature) baseline.signalSamples.mean() else 0.0
+            val stddev = if (isBaseMature) baseline.signalSamples.stddev() else 0.0
 
             // ── Snapshot pre-update state for anomaly checks ────────────
             val previousEarfcns = baseline.observedEarfcns.toSet()
@@ -223,7 +228,7 @@ class BehavioralBaselineDetector @Inject constructor(
                 baseline.observedPcis.add(cell.pci)
             }
             // Record which neighbours this CID co-occurs with
-            if (cell.cid == servingCid) {
+            if (key == serving) {
                 for (nCid in neighborCids) {
                     baseline.observedNeighborCids.add(nCid)
                 }
@@ -255,8 +260,6 @@ class BehavioralBaselineDetector @Inject constructor(
 
             // ── Check 2: Signal strength anomaly (mean ± 2σ) ────────────
             if (baseline.signalSamples.size() >= MIN_OBSERVATIONS) {
-                val mean = baseline.signalSamples.mean()
-                val stddev = baseline.signalSamples.stddev()
                 val threshold = maxOf(SIGNAL_DEVIATION_THRESHOLD, 2.0 * stddev)
                 val deviation = cell.signalStrength - mean
 
@@ -277,7 +280,7 @@ class BehavioralBaselineDetector @Inject constructor(
             if (cell.latitude != null && cell.longitude != null) {
                 try {
                     val knownTower = knownTowerDao.findTower(
-                        cell.mcc, cell.mnc, cell.lacTac, cell.cid
+                        cell.mcc, cell.mnc, cell.lacTac, cell.cid, cell.radio
                     )
                     if (knownTower != null) {
                         val dbDistanceM = haversineM(
@@ -289,7 +292,7 @@ class BehavioralBaselineDetector @Inject constructor(
                         // Use simple path-loss estimate: strong signal (> -70 dBm)
                         // implies < ~500m for typical macro tower.
                         val signalImpliesNearby = cell.signalStrength > -70
-                        val dbSaysFar = dbDistanceM > 1500.0
+                        val dbSaysFar = dbDistanceM - knownTower.range.coerceAtLeast(0) > 1500.0
 
                         if (signalImpliesNearby && dbSaysFar) {
                             totalScore += 2.5
@@ -300,47 +303,13 @@ class BehavioralBaselineDetector @Inject constructor(
                         }
                     }
                 } catch (_: Exception) {
-                    // DB query failure — skip this check silently
+                    // DB query failure - skip this check silently
                 }
             }
-
-            // ── Check 4: Duplicate CID in same scan ─────────────────────
-            val sameCidEntries = currentCidMap[cell.cid]
-            if (sameCidEntries != null && sameCidEntries.size > 1) {
-                // Same CID appeared multiple times — check for PCI mismatch
-                val distinctPcis = sameCidEntries
-                    .map { it.pci }
-                    .filter { it != UNAVAILABLE }
-                    .distinct()
-                if (distinctPcis.size > 1) {
-                    // Smoking gun: same CID, different PCI = definite clone
-                    totalScore += 5.0
-                    indicators["duplicate_cid_pci_${cell.cid}"] =
-                        "CID ${cell.cid} seen with multiple PCI values " +
-                        "(${distinctPcis.joinToString(", ")}) in same scan. " +
-                        "Two transmitters using the same Cell ID — definite spoofing."
-                } else {
-                    // Same CID, same PCI — still suspicious (serving + neighbor)
-                    totalScore += 2.0
-                    indicators["duplicate_cid_${cell.cid}"] =
-                        "CID ${cell.cid} appears ${sameCidEntries.size} times in " +
-                        "current scan (both serving and neighbor?). " +
-                        "Possible CID cloning."
-                }
-            }
-
-            // ── Check 5: Timing Advance inconsistency ───────────────────
-            // CellTower model doesn't have TA directly, but we can check
-            // from the history — if history entries for this CID at our location
-            // had consistent TA and now it's wildly different.
-            // Note: TA is not in the CellTower model, so we use signal as a proxy
-            // for distance + compare to DB. This is folded into Check 3 above.
-            // If TA were available we'd add it here. Leaving the check structure
-            // for future enhancement when CellTower gains a timingAdvance field.
 
             // ── Check 6: Neighbour list inconsistency ───────────────────
             // Use the pre-update snapshot so current scan doesn't pollute the comparison.
-            if (cell.cid == servingCid && previousNeighbors.size >= 3) {
+            if (key == serving && previousNeighbors.size >= 3) {
                 val learned = previousNeighbors
                 val current = neighborCids
 
@@ -434,31 +403,31 @@ class BehavioralBaselineDetector @Inject constructor(
 
         return when {
             hasDuplicate ->
-                "Definite cell-identity spoofing: same CID seen with different PCI values — " +
+                "Definite cell-identity spoofing: same CID seen with different PCI values - " +
                 "two transmitters using one identity (score %.1f)".format(score)
             hasBandChange && hasTacChange ->
-                "Known tower changed both frequency band AND tracking area — " +
+                "Known tower changed both frequency band AND tracking area - " +
                 "strong indicator of CID spoofing (score %.1f)".format(score)
             hasBandChange ->
-                "Known tower broadcasting on an unexpected frequency band — " +
+                "Known tower broadcasting on an unexpected frequency band - " +
                 "real towers don't change bands (score %.1f)".format(score)
             hasTacChange ->
-                "Known tower appeared under a new Tracking Area Code — " +
+                "Known tower appeared under a new Tracking Area Code - " +
                 "real infrastructure doesn't reassign TAC (score %.1f)".format(score)
             hasGeoDisplacement && hasSignalAnomaly ->
-                "Known tower shows abnormal signal strength AND geographic displacement — " +
+                "Known tower shows abnormal signal strength AND geographic displacement - " +
                 "likely a nearby spoofer broadcasting this CID (score %.1f)".format(score)
             hasGeoDisplacement ->
-                "Known tower signal implies it is much closer than its actual position — " +
+                "Known tower signal implies it is much closer than its actual position - " +
                 "possible nearby spoofer (score %.1f)".format(score)
             hasSignalAnomaly ->
-                "Known tower signal strength deviates significantly from baseline — " +
+                "Known tower signal strength deviates significantly from baseline - " +
                 "possible nearby spoofer (score %.1f)".format(score)
             hasNeighborMismatch ->
-                "Known tower reporting unfamiliar neighbor cells — " +
+                "Known tower reporting unfamiliar neighbor cells - " +
                 "spoofer may not know the real tower's configuration (score %.1f)".format(score)
             else ->
-                "Behavioral anomaly detected on known tower — %d indicators, score %.1f".format(
+                "Behavioral anomaly detected on known tower - %d indicators, score %.1f".format(
                     indicators.size, score
                 )
         }

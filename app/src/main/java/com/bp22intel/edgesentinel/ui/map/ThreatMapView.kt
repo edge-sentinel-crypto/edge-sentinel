@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -126,6 +126,8 @@ fun ThreatMapView(
     threats: List<GeolocatedThreat>,
     userLocation: Pair<Double, Double>,
     onThreatClick: (GeolocatedThreat) -> Unit,
+    selectedThreat: GeolocatedThreat?,
+    onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     isNetworkAvailable: Boolean = true,
     heatMapPoints: List<HeatMapPoint> = emptyList(),
@@ -133,7 +135,6 @@ fun ThreatMapView(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var selectedThreat by remember { mutableStateOf<GeolocatedThreat?>(null) }
     var hasCenteredOnce by remember { mutableStateOf(false) }
 
     // Configure osmdroid before constructing MapView
@@ -144,8 +145,8 @@ fun ThreatMapView(
             setMultiTouchControls(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             setBackgroundColor(0xFF0D1117.toInt())
-            minZoomLevel = 3.0
-            maxZoomLevel = 19.0
+
+
         }
     }
 
@@ -249,7 +250,6 @@ fun ThreatMapView(
                     snippet = "${threat.category.label} - ${threat.threatLevel.label}"
                     icon = getThreatDrawable(threat.threatLevel, threat.category)
                     setOnMarkerClickListener { _, _ ->
-                        selectedThreat = threat
                         onThreatClick(threat)
                         true
                     }
@@ -356,7 +356,7 @@ fun ThreatMapView(
 
         // OSM attribution
         Text(
-            text = "© OpenStreetMap contributors",
+            text = OfflineMbtilesManager.pack.value?.attribution ?: "© OpenStreetMap contributors",
             style = MaterialTheme.typography.labelSmall,
             color = TextSecondary.copy(alpha = 0.7f),
             modifier = Modifier
@@ -368,7 +368,7 @@ fun ThreatMapView(
         selectedThreat?.let { threat ->
             ThreatInfoPopup(
                 threat = threat,
-                onDismiss = { selectedThreat = null },
+                onDismiss = onDismiss,
                 modifier = Modifier.align(Alignment.TopEnd)
             )
         }

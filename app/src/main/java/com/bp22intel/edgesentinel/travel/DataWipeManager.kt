@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -11,16 +11,18 @@
 package com.bp22intel.edgesentinel.travel
 
 import android.content.Context
-import android.net.Uri
+import androidx.sqlite.db.SupportSQLiteDatabase
+import com.bp22intel.edgesentinel.data.WipeInProgress
+import com.bp22intel.edgesentinel.data.local.EdgeSentinelDatabase
+import com.bp22intel.edgesentinel.data.local.SqlCipherKeyManager
+import kotlinx.coroutines.*
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.preferencesDataStore
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.SecureRandom
 
-private val Context.travelWipeDataStore by preferencesDataStore(name = "travel_wipe")
 
 enum class WipeScope {
     TRAVEL_DATA,    // Baselines, alert history, and scan data from the trip
@@ -114,275 +116,166 @@ class SecureDeleter(
     }
 }
 
-class DataWipeManager(private val context: Context) {
-
+class DataWipeManager(
+    private val context: Context,
+    private val database: EdgeSentinelDatabase,
+    private val caches: WipeCacheRegistry
+) {
     companion object {
-        private const val OVERWRITE_PASSES = 3
-
-        /**
-         * Round 4 (D3): travel-period rows to delete. Matches the confirm dialog
-         * ("baselines, alert history, and scan data collected during this trip").
-         * Cells use last_seen, so pre-trip cells re-seen on the trip are removed too.
-         */
-        val TRAVEL_WIPE_SQL: List<String> = listOf(
-            "DELETE FROM alerts WHERE timestamp >= ?",
-            "DELETE FROM scans WHERE timestamp >= ?",
-            "DELETE FROM cells WHERE last_seen >= ?",
-            "DELETE FROM estimated_tower_positions WHERE last_updated >= ?",
-            "DELETE FROM baselines WHERE updated_at >= ?",
-            "DELETE FROM ble_devices WHERE last_seen >= ?",
-            "DELETE FROM wifi_bssid_sightings WHERE last_seen >= ?"
+        private const val RANGE = "timestamp >= ? AND timestamp <= ?"
+        val TRAVEL_WIPE_SQL = listOf(
+            "DELETE FROM alert_feedback WHERE $RANGE OR alert_id IN (SELECT id FROM alerts WHERE $RANGE)",
+            "DELETE FROM alerts WHERE $RANGE",
+            "DELETE FROM scans WHERE $RANGE",
+            "DELETE FROM cells WHERE last_seen >= ? AND last_seen <= ? OR first_seen BETWEEN ? AND ?",
+            "DELETE FROM estimated_tower_positions WHERE last_updated >= ? AND last_updated <= ?",
+            "DELETE FROM baselines WHERE updated_at >= ? AND updated_at <= ? OR created_at BETWEEN ? AND ?",
+            "DELETE FROM ble_devices WHERE last_seen >= ? AND last_seen <= ? OR first_seen BETWEEN ? AND ?",
+            "DELETE FROM wifi_bssid_sightings WHERE last_seen >= ? AND last_seen <= ? OR first_seen BETWEEN ? AND ?",
+            "DELETE FROM trusted_networks WHERE added_at >= ? AND added_at <= ?"
         )
 
-        /** Runs every [TRAVEL_WIPE_SQL] statement; a failure is recorded and the rest still run. */
-        fun runTravelWipe(
-            entryTimestamp: Long,
-            errors: MutableList<String>,
-            exec: (String, Array<Any>) -> Unit
-        ): Int {
-            if (entryTimestamp <= 0) return 0
-            var ok = 0
+        internal fun runTravelWipe(scope: TripScope, exec: (String, Array<Any>) -> Unit) {
             for (sql in TRAVEL_WIPE_SQL) {
-                try {
-                    exec(sql, arrayOf(entryTimestamp)); ok++
-                } catch (e: Exception) {
-                    errors.add("Travel wipe failed ($sql): ${e.message ?: e.javaClass.simpleName}")
-                }
+                val args = Array<Any>(sql.count { it == '?' }) { if (it % 2 == 0) scope.entryTimestamp else scope.exitTimestamp }
+                exec(sql, args)
             }
-            return ok
+        }
+
+        internal fun clearDatabaseTables(db: SupportSQLiteDatabase, scope: TripScope) {
+            db.beginTransaction()
+            try {
+                runTravelWipe(scope) { sql, args ->
+                    db.execSQL(sql, args)
+                    // Verify the feedback links before deleting the parent alerts.
+                    db.query(sql.replaceFirst("DELETE FROM", "SELECT count(*) FROM"), args).use {
+                        check(it.moveToFirst() && it.getLong(0) == 0L) { "Trip row verification failed" }
+                    }
+                }
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
         }
     }
 
-    /**
-     * Clears travel-period rows. [entryTimestamp] is the travel-mode entry time;
-     * when it is not positive, no database rows are deleted.
-     */
-    suspend fun wipeTravelData(entryTimestamp: Long): WipeResult {
-        return performWipe(WipeScope.TRAVEL_DATA, entryTimestamp = entryTimestamp)
+    suspend fun wipeTravelData(scope: TripScope?): WipeResult = withContext(Dispatchers.IO) {
+        if (scope == null) return@withContext WipeResult.of(0, listOf("No valid trip selected"))
+        val connection = try { database.openHelper.writableDatabase } catch (e: Exception) {
+            return@withContext WipeResult.of(0, listOf("Failed to open trip database: ${e.javaClass.simpleName}"))
+        }
+        if (!WipeInProgress.beginTrip()) return@withContext WipeResult.of(0, listOf("Another wipe is active"))
+        try {
+            check(withTimeoutOrNull(5000) {
+                while (WipeInProgress.activeOperations > 0) delay(25)
+                true
+            } == true) { "Writers still active" }
+            caches.clear()
+            clearDatabaseTables(connection, scope)
+            var truncated = false
+            for (attempt in 1..4) {
+                truncated = connection.query("PRAGMA wal_checkpoint(TRUNCATE)").use {
+                    it.moveToFirst() && it.getInt(0) == 0 && it.getInt(1) <= 0
+                }
+                if (truncated) break
+                delay(100)
+            }
+            check(truncated) { "Trip deleted but WAL checkpoint busy. Retry verification." }
+            caches.clear()
+            val errors = mutableListOf<String>()
+            val deleter = SecureDeleter(errors, passes = 0)
+            var deleted = 0
+            for (file in listOf(File(context.cacheDir, "logs"), File(context.cacheDir, "exports"), File(context.filesDir, "travel_exports"), File(context.filesDir, "travel"))) {
+                if (file.exists()) deleted += deleter.deleteDirectory(file)
+            }
+            WipeResult.of(deleted, errors)
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { WipeResult.of(0, listOf(e.message ?: "Trip wipe failed")) }
+        finally {
+            WipeInProgress.endTrip()
+            database.invalidationTracker.refreshVersionsAsync()
+        }
     }
 
-    suspend fun exportThenWipe(passphrase: String, entryTimestamp: Long): Pair<Uri?, WipeResult> {
-        val exporter = TravelExporter(context)
-        val exportUri = exporter.exportEncrypted(passphrase)
-        val wipeResult = performWipe(WipeScope.TRAVEL_DATA, entryTimestamp = entryTimestamp)
-        return Pair(exportUri, wipeResult)
-    }
-
-    /**
-     * Wipes all app data. [dataStores] are the live (injected) DataStore
-     * instances; they are cleared through their own API BEFORE any file is
-     * deleted, so the in-memory singletons cannot rewrite old values later.
-     * The caller must close Room first and restart the process afterwards.
-     */
-    suspend fun panicWipe(dataStores: List<DataStore<Preferences>> = emptyList()): WipeResult {
-        return performWipe(WipeScope.ALL_DATA, dataStores = dataStores)
-    }
-
-    private suspend fun performWipe(
-        scope: WipeScope,
-        entryTimestamp: Long = 0L,
-        dataStores: List<DataStore<Preferences>> = emptyList()
-    ): WipeResult {
+    /** Caller must first drain writers and close both Room owners. Cold cleanup re-verifies after process death. */
+    suspend fun panicWipe(dataStores: List<DataStore<Preferences>>): WipeResult {
+        check(WipeInProgress.panicActive && !database.isOpen)
+        caches.clear()
         val errors = mutableListOf<String>()
-        val deleter = SecureDeleter(errors, OVERWRITE_PASSES)
-        var filesDeleted = 0
-
-        try {
-            // 1. Clear DataStores through their live instances (before file delete)
-            clearDataStores(scope, dataStores, errors)
-
-            // 2. Clear database tables
-            filesDeleted += clearDatabaseTables(scope, entryTimestamp, errors)
-
-            // Securely delete files in internal storage
-            val travelDir = File(context.filesDir, "travel")
-            if (travelDir.exists()) {
-                filesDeleted += deleter.deleteDirectory(travelDir)
-            }
-
-            // Clean plaintext CSV exports in cacheDir/exports for both TRAVEL_DATA and ALL_DATA wipes
-            val exportsCacheDir = File(context.cacheDir, "exports")
-            if (exportsCacheDir.exists()) {
-                filesDeleted += deleter.deleteDirectory(exportsCacheDir)
-            }
-
-            if (scope == WipeScope.ALL_DATA) {
-                // Dynamically enumerate all SharedPreferences XML files plus known names
-                val prefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
-                val discoveredPrefNames = prefsDir.listFiles()
-                    ?.filter { it.isFile && it.name.endsWith(".xml") }
-                    ?.map { it.name.removeSuffix(".xml") }
-                    ?: emptyList()
-                val allPrefNames = (discoveredPrefNames + listOf(
-                    "edge_sentinel",
-                    "travel_checklist",
-                    "trusted_mitm_services",
-                    "network_integrity_history",
-                    "tower_database_prefs",
-                    "osmdroid",
-                    "panic_wipe_status"
-                )).distinct()
-                allPrefNames.forEach { name ->
-                    try {
-                        val ok = context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().commit()
-                        if (!ok) errors.add("Failed to clear SharedPreferences $name (commit returned false)")
-                    } catch (e: Exception) {
-                        errors.add("Failed to clear SharedPreferences $name: ${e.message ?: e.javaClass.simpleName}")
-                    }
-                }
-
-                // Overwrite and delete all app databases and sidecar files (-wal, -shm, -journal)
-                // BEFORE calling deleteDatabase() so original flash blocks are overwritten in place.
-                val dbNames = (context.databaseList().toList() + listOf("edge_sentinel.db", "edge_sentinel_database")).distinct()
-                for (dbName in dbNames) {
-                    try {
-                        val mainDbFile = context.getDatabasePath(dbName)
-                        val existed = mainDbFile.exists()
-                        for (suffix in listOf("", "-wal", "-shm", "-journal")) {
-                            val candidate = File(mainDbFile.path + suffix)
-                            if (candidate.exists() && candidate.isFile) {
-                                if (deleter.deleteFile(candidate)) filesDeleted++
-                            }
-                        }
-                        val stillExists = mainDbFile.exists()
-                        val deleted = context.deleteDatabase(dbName)
-                        if (deleted && stillExists) filesDeleted++
-                        else if (existed && context.getDatabasePath(dbName).exists()) {
-                            errors.add("Failed to delete database $dbName (deleteDatabase returned false)")
-                        }
-                    } catch (e: Exception) {
-                        errors.add("Failed to delete database $dbName: ${e.message}")
-                    }
-                }
-                val dbDir = context.getDatabasePath("edge_sentinel.db").parentFile
-                if (dbDir != null && dbDir.exists()) {
-                    filesDeleted += deleter.deleteDirectory(dbDir)
-                }
-
-                // N3: confirm that no database file survived (main, -wal, -shm, -journal).
-                val mainDb = context.getDatabasePath("edge_sentinel.db")
-                val leftovers = listOf("", "-wal", "-shm", "-journal")
-                    .map { File(mainDb.path + it) }
-                    .filter { it.exists() }
-                if (leftovers.isNotEmpty()) {
-                    errors.add("Database files still exist after wipe: " + leftovers.joinToString { it.name })
-                }
-
-                // Clear all shared preferences files
-                if (prefsDir.exists()) {
-                    filesDeleted += deleter.deleteDirectory(prefsDir)
-                }
-
-                // Clear DataStore directory
-                val dataStoreDir = File(context.filesDir, "datastore")
-                if (dataStoreDir.exists()) {
-                    filesDeleted += deleter.deleteDirectory(dataStoreDir)
-                }
-
-                // Clear all files in filesDir (offline towers, exports, calibration, etc.)
-                context.filesDir.listFiles()?.forEach { file ->
-                    if (file.isDirectory) filesDeleted += deleter.deleteDirectory(file)
-                    else if (deleter.deleteFile(file)) filesDeleted++
-                }
-
-                // Clear cache
-                context.cacheDir.listFiles()?.forEach { file ->
-                    if (file.isDirectory) filesDeleted += deleter.deleteDirectory(file)
-                    else if (deleter.deleteFile(file)) filesDeleted++
-                }
-
-                // Clear external cache if available
-                context.externalCacheDir?.listFiles()?.forEach { file ->
-                    if (file.isDirectory) filesDeleted += deleter.deleteDirectory(file)
-                    else if (deleter.deleteFile(file)) filesDeleted++
-                }
-            }
-        } catch (e: Exception) {
-            errors.add("Wipe error: ${e.message}")
-        }
-
-        // success is true only when no error was recorded.
-        return WipeResult.of(filesDeleted, errors)
+        for (store in dataStores) try { store.edit { it.clear() } } catch (_: Exception) { errors.add("DataStore clear failed") }
+        val result = PendingPanicWipe.clean(context, cold = false)
+        return WipeResult.of(result.filesDeleted, errors + result.errors)
     }
+}
 
-    private suspend fun clearDataStores(
-        scope: WipeScope,
-        dataStores: List<DataStore<Preferences>>,
-        errors: MutableList<String>
-    ) {
-        try {
-            context.travelWipeDataStore.edit { it.clear() }
-        } catch (e: Exception) {
-            errors.add("Failed to clear travel_wipe DataStore: ${e.message}")
-        }
-        if (scope == WipeScope.ALL_DATA) {
-            for (store in dataStores) {
-                try {
-                    store.edit { it.clear() }
-                } catch (e: Exception) {
-                    errors.add("Failed to clear DataStore: ${e.message}")
-                }
-            }
-            // Files under filesDir/datastore are deleted later in performWipe,
-            // after every live instance has been cleared.
+/** Contains no account, trip, location or time. Survives any interrupted cleanup. */
+object PendingPanicWipe {
+    private fun marker(context: Context) = File(context.noBackupFilesDir, "pending_panic_wipe")
+
+    fun pending(context: Context) = marker(context).exists()
+
+    fun mark(context: Context) {
+        val flag = marker(context)
+        flag.outputStream().use { it.write(1); it.fd.sync() }
+        java.nio.channels.FileChannel.open(context.noBackupFilesDir.toPath(), java.nio.file.StandardOpenOption.READ).use {
+            it.force(true)
         }
     }
 
-    private fun clearDatabaseTables(
-        scope: WipeScope,
-        entryTimestamp: Long,
-        errors: MutableList<String>
-    ): Int {
-        var cleared = 0
-        try {
-            val candidates = listOf(
-                context.getDatabasePath("edge_sentinel.db"),
-                context.getDatabasePath("edge_sentinel_database")
-            )
-            val dbFile = candidates.firstOrNull { it.exists() }
-            if (dbFile != null && dbFile.exists()) {
-                val db = android.database.sqlite.SQLiteDatabase.openDatabase(
-                    dbFile.absolutePath, null,
-                    android.database.sqlite.SQLiteDatabase.OPEN_READWRITE
-                )
-                db.use {
-                    try {
-                        it.rawQuery("PRAGMA secure_delete = ON", null).use { c -> c.moveToFirst() }
-                    } catch (e: Exception) {
-                        errors.add("Failed to enable PRAGMA secure_delete: ${e.message ?: e.javaClass.simpleName}")
-                    }
-                    if (scope == WipeScope.TRAVEL_DATA) {
-                        // Only clear travel-period data. Real table names are
-                        // `alerts`, `scans`, `cells` (there is no travel_sessions
-                        // table; the entry time comes from the travel_mode DataStore).
-                        // Round 4 (D3): every table the confirm dialog promises.
-                        cleared += runTravelWipe(entryTimestamp, errors) { sql, args -> it.execSQL(sql, args) }
-                    } else {
-                        // Clear everything
-                        val cursor = it.rawQuery(
-                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'android_%' AND name != 'room_master_table'",
-                            null
-                        )
-                        cursor.use { c ->
-                            while (c.moveToNext()) {
-                                val tableName = c.getString(0)
-                                it.execSQL("DELETE FROM $tableName")
-                                cleared++
-                            }
-                        }
-                    }
-                    try {
-                        it.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { c -> c.moveToFirst() }
-                    } catch (e: Exception) {
-                        errors.add("Failed to checkpoint WAL: ${e.message ?: e.javaClass.simpleName}")
-                    }
-                    it.execSQL("VACUUM")
-                }
-            }
-        } catch (e: Exception) {
-            // NF4: a failed table wipe is a failed wipe. Report it; never swallow it.
-            errors.add("Failed to clear database tables: ${e.message ?: e.javaClass.simpleName}")
+    fun recover(context: Context) {
+        val flag = marker(context)
+        if (!flag.exists()) return
+        val result = clean(context, cold = true)
+        check(result.success) { "Panic cleanup incomplete. App storage remains locked." }
+        com.bp22intel.edgesentinel.service.MonitoringService.markPanicWipeSuppression(context)
+        check(flag.delete()) { "Cannot finalize panic cleanup" }
+    }
+
+    private fun tileRoots(context: Context): Set<File> {
+        val roots = (listOfNotNull(context.filesDir, context.cacheDir, context.getExternalFilesDir(null)) +
+            context.getExternalFilesDirs(null).filterNotNull()).map { it.canonicalFile }
+        val defaults = roots.map { File(it, "osmdroid") }
+        val configured = context.getSharedPreferences("osmdroid", Context.MODE_PRIVATE).all.values
+            .filterIsInstance<String>().filter { it.startsWith("/") }.map { File(it).canonicalFile }
+        return (defaults + configured).filter { file ->
+            val canonical = file.canonicalFile
+            roots.any { root -> canonical.path.startsWith(root.path + File.separator) } &&
+                (canonical.name == "osmdroid" || canonical.name == "tiles")
+        }.toSet()
+    }
+
+    internal fun clean(context: Context, cold: Boolean): WipeResult {
+        check(marker(context).exists())
+        val errors = mutableListOf<String>()
+        val tiles = try { tileRoots(context) } catch (_: Exception) {
+            errors.add("Tile storage inaccessible"); emptySet()
         }
-        return cleared
+        try { SqlCipherKeyManager.destroy(context) } catch (_: Exception) { errors.add("Database key retirement failed") }
+        val targets = linkedSetOf<File>()
+        val db = context.getDatabasePath("edge_sentinel.db")
+        val names = listOf("edge_sentinel.db", "edge_sentinel_database", "edge_sentinel_towers.db")
+        db.parentFile?.listFiles()?.filterTo(targets) { f -> names.any { f.name.startsWith(it) } }
+        for (name in names) for (suffix in listOf("", "-wal", "-shm", "-journal", ".encrypted", ".cutover")) {
+            targets.add(context.getDatabasePath(name + suffix))
+        }
+        // Map writers and preference writers are guaranteed gone only on the cold pass.
+        if (cold) {
+            targets.addAll(tiles)
+            targets.add(File(context.applicationInfo.dataDir, "shared_prefs"))
+            listOf(context.filesDir, context.cacheDir).plus(context.externalCacheDirs.filterNotNull()).forEach { root ->
+                root.listFiles()?.let { targets.addAll(it) }
+            }
+        }
+        // Flash storage has no reliable in-place overwrite guarantee. Destroy keys and verify unlink.
+        var deleted = 0
+        fun remove(file: File) {
+            if (java.nio.file.Files.isSymbolicLink(file.toPath())) {
+                if (!file.delete()) errors.add("Cannot remove storage link")
+                return
+            }
+            if (!file.exists()) return
+            if (file.isDirectory) file.listFiles()?.forEach(::remove)
+            if (!file.delete() || file.exists()) errors.add("Storage artifact remains: ${file.name}") else deleted++
+        }
+        targets.forEach(::remove)
+        return WipeResult.of(deleted, errors)
     }
 }

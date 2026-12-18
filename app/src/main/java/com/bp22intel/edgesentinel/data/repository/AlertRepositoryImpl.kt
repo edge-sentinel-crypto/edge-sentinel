@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -28,7 +28,7 @@ class AlertRepositoryImpl @Inject constructor(
 ) : AlertRepository {
 
     override suspend fun insertAlert(alert: Alert): Long = WipeInProgress.access {
-        alertDao.insert(alert.toEntity())
+        alertDao.insert(alert.toEntity().copy(targetKey = alert.targetKey ?: com.bp22intel.edgesentinel.domain.model.wifiKey(alert.detailsJson)))
     }
 
     override fun getAllAlerts(): Flow<List<Alert>> =
@@ -62,6 +62,10 @@ class AlertRepositoryImpl @Inject constructor(
 
     override suspend fun acknowledgeAllForCellId(cellId: Long) = WipeInProgress.access {
         alertDao.acknowledgeByCellId(cellId)
+    }
+
+    override suspend fun acknowledgeMatchingTarget(id: Long) = WipeInProgress.access {
+        alertDao.acknowledgeMatchingTarget(id)
     }
 
     override suspend fun acknowledgeAllForSsid(ssid: String) = WipeInProgress.access {

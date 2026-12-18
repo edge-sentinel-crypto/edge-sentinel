@@ -1,37 +1,21 @@
-/*
- * Edge Sentinel — Cellular Threat Detection for Android
- * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
- *
- * This software is proprietary and confidential. Unauthorized copying,
- * modification, distribution, or use of this software, in whole or in
- * part, is strictly prohibited without prior written permission from
- * BP22 Intel.
- */
-
 package com.bp22intel.edgesentinel.travel
 
 import android.content.Context
 import android.telephony.TelephonyManager
-import androidx.datastore.preferences.core.booleanPreferencesKey
-import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.intPreferencesKey
-import androidx.datastore.preferences.core.longPreferencesKey
-import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.UUID
 
 private val Context.travelDataStore by preferencesDataStore(name = "travel_mode")
 
-enum class TravelState {
-    INACTIVE,
-    LEARNING,
-    ACTIVE,
-    EXITING
+enum class TravelState { INACTIVE, LEARNING, ACTIVE, EXITING }
+
+data class TripScope(val tripId: String, val entryTimestamp: Long, val exitTimestamp: Long) {
+    init { require(tripId.isNotBlank() && entryTimestamp > 0 && exitTimestamp >= entryTimestamp) { "Invalid trip scope" } }
 }
 
 data class TravelModeState(
@@ -40,138 +24,105 @@ data class TravelModeState(
     val currentCountryName: String? = null,
     val entryTimestamp: Long = 0L,
     val sensitivityMultiplier: Float = 1.0f,
-    val threatProfile: CountryThreatProfile? = null
-)
+    val threatProfile: CountryThreatProfile? = null,
+    val tripId: String? = null,
+    val exitTimestamp: Long? = null
+) {
+    fun scope(now: Long = System.currentTimeMillis()): TripScope? {
+        val id = tripId?.takeIf { it.isNotBlank() } ?: return null
+        val end = exitTimestamp ?: now.takeIf { state != TravelState.INACTIVE } ?: return null
+        return if (entryTimestamp > 0 && end >= entryTimestamp) TripScope(id, entryTimestamp, end) else null
+    }
+}
 
-class TravelMode(private val context: Context) {
+class TravelMode internal constructor(private val context: Context, private val store: DataStore<Preferences>) {
+    constructor(context: Context) : this(context, context.travelDataStore)
 
     companion object {
-        private val KEY_STATE = stringPreferencesKey("travel_state")
-        private val KEY_COUNTRY_CODE = stringPreferencesKey("country_code")
-        private val KEY_ENTRY_TIMESTAMP = longPreferencesKey("entry_timestamp")
-        private val KEY_MANUAL_ACTIVE = booleanPreferencesKey("manual_active")
-        private val KEY_SENSITIVITY_OVERRIDE = intPreferencesKey("sensitivity_override")
+        private val STATE = stringPreferencesKey("travel_state")
+        private val COUNTRY = stringPreferencesKey("country_code")
+        private val ENTRY = longPreferencesKey("entry_timestamp")
+        private val EXIT = longPreferencesKey("exit_timestamp")
+        private val ID = stringPreferencesKey("trip_id")
+        private const val DAY = 86_400_000L
+        private val lock = Mutex()
 
-        private const val LEARNING_PERIOD_MS = 24 * 60 * 60 * 1000L // 24 hours
+        suspend fun selectedTrip(context: Context): TripScope? = read(context.travelDataStore).scope()
+        suspend fun active(context: Context) = read(context.travelDataStore).state != TravelState.INACTIVE
+
+        private suspend fun read(store: DataStore<Preferences>): TravelModeState {
+            val prefs = store.data.first()
+            val state = TravelState.entries.firstOrNull { it.name == prefs[STATE] } ?: TravelState.INACTIVE
+            return TravelModeState(state, prefs[COUNTRY], entryTimestamp = prefs[ENTRY] ?: 0,
+                tripId = prefs[ID], exitTimestamp = prefs[EXIT])
+        }
     }
 
     private val _state = MutableStateFlow(TravelModeState())
-    val state: StateFlow<TravelModeState> = _state.asStateFlow()
+    val state = _state.asStateFlow()
+    val isActive = state.map { it.state != TravelState.INACTIVE }
 
-    val isActive: Flow<Boolean> = _state.map { it.state != TravelState.INACTIVE }
-
-    suspend fun initialize() {
-        val prefs = context.travelDataStore.data.first()
-        val savedState = prefs[KEY_STATE]?.let {
-            try { TravelState.valueOf(it) } catch (_: Exception) { TravelState.INACTIVE }
-        } ?: TravelState.INACTIVE
-        val countryCode = prefs[KEY_COUNTRY_CODE]
-        val entryTimestamp = prefs[KEY_ENTRY_TIMESTAMP] ?: 0L
-
-        if (savedState != TravelState.INACTIVE && countryCode != null) {
-            val profile = CountryThreatProfiles.getProfile(countryCode)
-            val currentState = resolveState(savedState, entryTimestamp)
-            _state.value = TravelModeState(
-                state = currentState,
-                currentCountryCode = countryCode,
-                currentCountryName = profile?.countryName ?: countryCode,
-                entryTimestamp = entryTimestamp,
-                sensitivityMultiplier = calculateSensitivity(currentState, entryTimestamp),
-                threatProfile = profile
-            )
+    suspend fun initialize() = lock.withLock {
+        val saved = read(store)
+        if (saved.state == TravelState.INACTIVE) _state.value = saved else {
+            val id = saved.tripId ?: UUID.randomUUID().toString()
+            save(refresh(saved.copy(tripId = id), detectCountry()))
         }
     }
 
-    suspend fun activate(countryCode: String? = null) {
-        val detectedCountry = countryCode ?: detectCurrentCountry()
-        val profile = detectedCountry?.let { CountryThreatProfiles.getProfile(it) }
-        val now = System.currentTimeMillis()
-
-        val newState = TravelModeState(
-            state = TravelState.LEARNING,
-            currentCountryCode = detectedCountry,
-            currentCountryName = profile?.countryName ?: detectedCountry,
-            entryTimestamp = now,
-            sensitivityMultiplier = 1.5f, // Heightened during learning
-            threatProfile = profile
-        )
-        _state.value = newState
-        persistState(newState)
+    suspend fun activate(countryCode: String? = null) = lock.withLock {
+        val current = read(store)
+        val trip = if (current.state != TravelState.INACTIVE) current else TravelModeState(
+            state = TravelState.LEARNING, entryTimestamp = System.currentTimeMillis(), tripId = UUID.randomUUID().toString())
+        save(refresh(trip, countryCode ?: detectCountry()))
     }
 
-    suspend fun deactivate() {
-        _state.value = _state.value.copy(state = TravelState.EXITING)
-        persistState(_state.value)
+    suspend fun deactivate() = confirmExit()
+
+    suspend fun confirmExit() = lock.withLock {
+        val current = read(store)
+        if (current.state != TravelState.INACTIVE) {
+            save(TravelModeState(entryTimestamp = current.entryTimestamp, tripId = current.tripId,
+                exitTimestamp = System.currentTimeMillis()))
+        } else _state.value = current
     }
 
-    suspend fun confirmExit() {
+    suspend fun forget(scope: TripScope) = lock.withLock {
+        store.edit { prefs ->
+            check(prefs[ID] == scope.tripId) { "Trip changed during wipe" }
+            prefs.clear()
+        }
         _state.value = TravelModeState()
-        context.travelDataStore.edit { it.clear() }
     }
 
-    suspend fun onSimChanged(mcc: String) {
-        val countryCode = CountryThreatProfiles.mccToCountryCode(mcc)
-        val currentCountry = _state.value.currentCountryCode
+    suspend fun onSimChanged(mcc: String) = updateState(CountryThreatProfiles.mccToCountryCode(mcc))
 
-        if (countryCode != null && countryCode != currentCountry) {
-            activate(countryCode)
+    suspend fun updateState(country: String? = detectCountry()) = lock.withLock {
+        val current = read(store)
+        if (current.state != TravelState.INACTIVE) save(refresh(current, country))
+    }
+
+    private fun detectCountry(): String? = runCatching {
+        (context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager)?.networkCountryIso
+            ?.uppercase()?.takeIf { it.length == 2 }
+    }.getOrNull()
+
+    private fun refresh(trip: TravelModeState, country: String?): TravelModeState {
+        val duration = System.currentTimeMillis() - trip.entryTimestamp
+        val profile = country?.let(CountryThreatProfiles::getProfile)
+        return trip.copy(state = if (duration >= DAY) TravelState.ACTIVE else TravelState.LEARNING,
+            currentCountryCode = country, currentCountryName = profile?.countryName ?: country,
+            threatProfile = profile, sensitivityMultiplier = 1.5f - 0.5f * (duration.toFloat() / DAY).coerceIn(0f, 1f))
+    }
+
+    private suspend fun save(value: TravelModeState) {
+        store.edit { prefs ->
+            prefs[STATE] = value.state.name
+            prefs[ENTRY] = value.entryTimestamp
+            prefs[ID] = requireNotNull(value.tripId)
+            if (value.currentCountryCode == null) prefs.remove(COUNTRY) else prefs[COUNTRY] = value.currentCountryCode
+            if (value.exitTimestamp == null) prefs.remove(EXIT) else prefs[EXIT] = value.exitTimestamp
         }
-    }
-
-    suspend fun updateState() {
-        val current = _state.value
-        if (current.state == TravelState.INACTIVE) return
-
-        val resolved = resolveState(current.state, current.entryTimestamp)
-        if (resolved != current.state) {
-            val updated = current.copy(
-                state = resolved,
-                sensitivityMultiplier = calculateSensitivity(resolved, current.entryTimestamp)
-            )
-            _state.value = updated
-            persistState(updated)
-        }
-    }
-
-    fun setSensitivityOverride(level: Int) {
-        val current = _state.value
-        _state.value = current.copy(sensitivityMultiplier = level.toFloat() / 3f + 0.5f)
-    }
-
-    private fun detectCurrentCountry(): String? {
-        val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
-        return tm?.networkCountryIso?.uppercase()
-    }
-
-    private fun resolveState(currentState: TravelState, entryTimestamp: Long): TravelState {
-        if (currentState == TravelState.LEARNING) {
-            val elapsed = System.currentTimeMillis() - entryTimestamp
-            if (elapsed >= LEARNING_PERIOD_MS) {
-                return TravelState.ACTIVE
-            }
-        }
-        return currentState
-    }
-
-    private fun calculateSensitivity(state: TravelState, entryTimestamp: Long): Float {
-        return when (state) {
-            TravelState.INACTIVE -> 1.0f
-            TravelState.LEARNING -> {
-                val elapsed = System.currentTimeMillis() - entryTimestamp
-                val progress = (elapsed.toFloat() / LEARNING_PERIOD_MS).coerceIn(0f, 1f)
-                // Start at 1.5x, gradually reduce to 1.0x as learning period completes
-                1.5f - (0.5f * progress)
-            }
-            TravelState.ACTIVE -> 1.0f
-            TravelState.EXITING -> 0.8f
-        }
-    }
-
-    private suspend fun persistState(state: TravelModeState) {
-        context.travelDataStore.edit { prefs ->
-            prefs[KEY_STATE] = state.state.name
-            state.currentCountryCode?.let { prefs[KEY_COUNTRY_CODE] = it }
-            prefs[KEY_ENTRY_TIMESTAMP] = state.entryTimestamp
-        }
+        _state.value = value
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -28,28 +28,30 @@ interface CellDao {
     @Update
     suspend fun update(cell: CellTowerEntity)
 
-    @Query("SELECT * FROM cells WHERE mcc = :mcc AND mnc = :mnc AND lac_tac = :lacTac AND cid = :cid LIMIT 1")
-    suspend fun findByIdentity(mcc: Int, mnc: Int, lacTac: Int, cid: Int): CellTowerEntity?
+    @Query("SELECT * FROM cells WHERE mcc = :mcc AND mnc = :mnc AND lac_tac = :lacTac AND cid = :cid AND network_type = :networkType LIMIT 1")
+    suspend fun findByIdentity(mcc: Int, mnc: Int, lacTac: Int, cid: Long, networkType: String): CellTowerEntity?
 
     @Transaction
-    suspend fun upsertByIdentity(cell: CellTowerEntity) {
-        val existing = findByIdentity(cell.mcc, cell.mnc, cell.lacTac, cell.cid)
+    suspend fun upsertByIdentity(cell: CellTowerEntity): Long {
+        val existing = findByIdentity(cell.mcc, cell.mnc, cell.lacTac, cell.cid, cell.networkType)
         if (existing == null) {
-            insert(cell)
+            return insert(cell)
         } else {
+            val latest = if (cell.lastSeen >= existing.lastSeen) cell else existing
             update(
                 existing.copy(
-                    signalStrength = cell.signalStrength,
-                    networkType = cell.networkType,
-                    latitude = cell.latitude ?: existing.latitude,
-                    longitude = cell.longitude ?: existing.longitude,
+                    signalStrength = latest.signalStrength,
+                    networkType = latest.networkType,
+                    latitude = latest.latitude ?: existing.latitude,
+                    longitude = latest.longitude ?: existing.longitude,
                     firstSeen = minOf(existing.firstSeen, cell.firstSeen),
                     lastSeen = maxOf(existing.lastSeen, cell.lastSeen),
                     timesSeen = existing.timesSeen + maxOf(1, cell.timesSeen),
-                    earfcn = if (cell.earfcn != Int.MAX_VALUE) cell.earfcn else existing.earfcn,
-                    pci = if (cell.pci != Int.MAX_VALUE) cell.pci else existing.pci
+                    earfcn = if (latest.earfcn != Int.MAX_VALUE) latest.earfcn else existing.earfcn,
+                    pci = if (latest.pci != Int.MAX_VALUE) latest.pci else existing.pci
                 )
             )
+            return existing.id
         }
     }
 
@@ -57,7 +59,7 @@ interface CellDao {
     fun getAll(): Flow<List<CellTowerEntity>>
 
     @Query("SELECT * FROM cells WHERE cid = :cid LIMIT 1")
-    suspend fun getByCid(cid: Int): CellTowerEntity?
+    suspend fun getByCid(cid: Long): CellTowerEntity?
 
     @Query("SELECT * FROM cells WHERE lac_tac = :lacTac")
     suspend fun getByLacTac(lacTac: Int): List<CellTowerEntity>

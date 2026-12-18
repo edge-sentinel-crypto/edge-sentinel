@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.ui.wifi
+
+import com.bp22intel.edgesentinel.detection.wifi.trustKey
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -40,7 +42,6 @@ data class WifiUiState(
     val threats: List<WifiDetectionResult> = emptyList(),
     val environmentAnalysis: EnvironmentAnalysis? = null,
     val probeStatus: ProbePrivacyStatus? = null,
-    val healthScore: Int = 100,
     val trustedBssids: Set<String> = emptySet(),
     val trustedSsids: Set<String> = emptySet(),
     val trustedNetworks: List<TrustedNetworkEntity> = emptyList(),
@@ -65,6 +66,15 @@ class WifiViewModel @Inject constructor(
 
     init {
         startMonitoring()
+        viewModelScope.launch {
+            while (true) {
+                val coverage = wifiMonitor.coverage.at(android.os.SystemClock.elapsedRealtime(), 120_000L)
+                if (coverage.state != com.bp22intel.edgesentinel.sensor.Coverage.ACTIVE) {
+                    _uiState.update { it.copy(isScanning = false, environmentAnalysis = null) }
+                }
+                kotlinx.coroutines.delay(5_000L)
+            }
+        }
         assessProbePrivacy()
         loadTrustedNetworks()
     }
@@ -74,8 +84,8 @@ class WifiViewModel @Inject constructor(
             trustedNetworkDao.getAllTrusted().collect { trusted ->
                 _uiState.update { state ->
                     state.copy(
-                        trustedBssids = trusted.map { it.bssid }.toSet(),
-                        trustedSsids = trusted.map { it.ssid }.toSet(),
+                        trustedBssids = trusted.filter { it.bssid.startsWith("ap:") }.map { it.bssid }.toSet(),
+                        trustedSsids = trusted.filter { it.bssid == "ssid-trust:${it.ssid}" }.map { it.ssid }.toSet(),
                         trustedNetworks = trusted
                     )
                 }
@@ -85,24 +95,27 @@ class WifiViewModel @Inject constructor(
 
     fun trustNetwork(bssid: String, ssid: String, label: String? = null) {
         viewModelScope.launch {
+            val ap = _uiState.value.accessPoints.singleOrNull { it.bssid == bssid && it.ssid == ssid } ?: return@launch
             trustedNetworkDao.insert(
                 TrustedNetworkEntity(
-                    bssid = bssid,
+                    bssid = ap.trustKey,
                     ssid = ssid,
                     label = label ?: ssid
                 )
             )
+            sensorFusionEngine.trustWifiTarget("bssid:${ap.bssid.uppercase()}")
         }
     }
 
     fun untrustNetwork(bssid: String) {
         viewModelScope.launch {
-            trustedNetworkDao.removeByBssid(bssid)
+            val key = _uiState.value.accessPoints.singleOrNull { it.bssid == bssid }?.trustKey ?: bssid
+            trustedNetworkDao.removeByBssid(key)
         }
     }
 
     /**
-     * Trust an entire SSID — all current and future BSSIDs broadcasting this
+     * Trust an entire SSID - all current and future BSSIDs broadcasting this
      * SSID will be considered trusted. This is the right approach for mesh
      * networks where many APs share one SSID.
      *
@@ -111,28 +124,8 @@ class WifiViewModel @Inject constructor(
      */
     fun trustSsid(ssid: String) {
         viewModelScope.launch {
-            // Insert trust entries for all currently-visible APs with this SSID
             val visibleAps = _uiState.value.accessPoints.filter { it.ssid == ssid }
-            val entities = visibleAps.map { ap ->
-                TrustedNetworkEntity(
-                    bssid = ap.bssid,
-                    ssid = ssid,
-                    label = "$ssid (auto-trusted)"
-                )
-            }
-            if (entities.isNotEmpty()) {
-                trustedNetworkDao.insertAll(entities)
-            } else {
-                // No visible APs yet — insert an SSID-level marker
-                trustedNetworkDao.insert(
-                    TrustedNetworkEntity(
-                        bssid = "ssid-trust:$ssid",
-                        ssid = ssid,
-                        label = "$ssid (SSID-level trust)"
-                    )
-                )
-            }
-
+            trustedNetworkDao.insert(TrustedNetworkEntity(bssid = "ssid-trust:$ssid", ssid = ssid, label = ssid))
             val apCount = visibleAps.size
             _uiState.update { state ->
                 state.copy(
@@ -141,12 +134,7 @@ class WifiViewModel @Inject constructor(
                 )
             }
 
-            // Dismiss WiFi and related network detections from fusion
-            sensorFusionEngine.dismissDetection(WifiThreatType.EVIL_TWIN.name)
-            sensorFusionEngine.dismissDetection("ROGUE_AP")
-            sensorFusionEngine.dismissDetection("DEAUTH_FLOOD")
-            sensorFusionEngine.dismissDetection("KARMA_ATTACK")
-            sensorFusionEngine.recalculateClean()
+            sensorFusionEngine.trustWifiTarget("ssid:$ssid")
         }
     }
 
@@ -155,13 +143,14 @@ class WifiViewModel @Inject constructor(
      */
     fun untrustSsid(ssid: String) {
         viewModelScope.launch {
-            trustedNetworkDao.removeBySsid(ssid)
-            sensorFusionEngine.recalculateClean()
+            trustedNetworkDao.removeByBssid("ssid-trust:$ssid")
+            sensorFusionEngine.recalculate()
         }
     }
 
     fun isNetworkTrusted(bssid: String): Boolean {
-        return _uiState.value.trustedBssids.contains(bssid)
+        val ap = _uiState.value.accessPoints.firstOrNull { it.bssid == bssid } ?: return false
+        return _uiState.value.trustedNetworks.any { it.bssid == ap.trustKey && it.ssid == ap.ssid }
     }
 
     fun isSsidTrusted(ssid: String): Boolean {
@@ -179,12 +168,8 @@ class WifiViewModel @Inject constructor(
                     _uiState.update { it.copy(error = e.message) }
                 }
                 .collect { snapshot ->
-                    val history = wifiMonitor.getHistory()
-
-                    // Run threat detection with trusted network awareness
-                    val trustedBssids = _uiState.value.trustedBssids
-                    val trustedSsids = _uiState.value.trustedSsids
-                    val threats = threatDetector.analyze(snapshot, history, disconnectTimestamps, trustedBssids, trustedSsids)
+                    val history = snapshot.priorHistory
+                    val threats = threatDetector.analyzeWithTrustedNetworks(snapshot, history, snapshot.disconnects)
 
                     // Run environment analysis
                     val baseline = environmentAnalyzer.buildBaseline(history)
@@ -194,13 +179,7 @@ class WifiViewModel @Inject constructor(
                     val probeLeak = probeProtector.detectProbeLeak()
                     val allThreatsRaw = if (probeLeak != null) threats + probeLeak else threats
 
-                    // Filter out threats involving only trusted networks (by BSSID or SSID)
-                    val allThreats = allThreatsRaw.filter { result ->
-                        // Keep threat if ANY involved AP is NOT trusted
-                        result.involvedAps.any { ap ->
-                            !trustedBssids.contains(ap.bssid) && !trustedSsids.contains(ap.ssid)
-                        }
-                    }
+                    val allThreats = allThreatsRaw
 
                     _uiState.update { state ->
                         state.copy(
@@ -208,7 +187,6 @@ class WifiViewModel @Inject constructor(
                             accessPoints = snapshot.accessPoints,
                             threats = allThreats,
                             environmentAnalysis = envAnalysis,
-                            healthScore = envAnalysis?.healthScore ?: 100,
                             error = null
                         )
                     }
@@ -248,7 +226,7 @@ class WifiViewModel @Inject constructor(
 }
 
 enum class ApThreatLevel(val label: String) {
-    SAFE("Safe"),
+    SAFE("No finding"),
     SUSPICIOUS("Suspicious"),
     DANGEROUS("Dangerous")
 }

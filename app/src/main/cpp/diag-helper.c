@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Native DIAG Interface
+ * Edge Sentinel - Native DIAG Interface
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  * Proprietary and confidential.
  *
@@ -27,11 +27,15 @@
  * ---------------------------------------------------------------------------
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1  /* pipe2 */
+#endif
 #include <jni.h>
 #include <android/log.h>
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -43,27 +47,32 @@
 /* ---------- Logging macros ---------- */
 
 #define TAG "EdgeSentinel_Diag"
+#ifndef NDEBUG
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, TAG, __VA_ARGS__)
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
+#else
+#define LOGD(...) ((void)0)
+#define LOGI(...) ((void)0)
+#endif
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 /* ---------- Qualcomm DIAG driver constants ---------- */
 
 /*
- * DIAG_IOCTL_SWITCH_LOGGING — switches the DIAG driver between logging
+ * DIAG_IOCTL_SWITCH_LOGGING - switches the DIAG driver between logging
  * modes. Value 7 is the standard ioctl number defined in the MSM kernel
  * DIAG char driver (diagchar.h).
  */
 #define DIAG_IOCTL_SWITCH_LOGGING   7
 
 /*
- * MEMORY_DEVICE_MODE (2) — routes DIAG output to a userspace-readable
+ * MEMORY_DEVICE_MODE (2) - routes DIAG output to a userspace-readable
  * memory buffer instead of the default USB/UART transport.
  */
 #define DIAG_MODE_MEMORY_DEVICE     2
 
-/* Read buffer capacity (1 MB — matches typical DIAG transfer limits) */
+/* Read buffer capacity (1 MB - matches typical DIAG transfer limits) */
 #define READ_BUF_CAPACITY  (1024 * 1024)
 
 /*
@@ -79,20 +88,27 @@ struct diag_log_mode_param {
 
 /* ---------- Module state ---------- */
 
-/* Mutex protecting g_diag_fd and g_read_buf across concurrent JNI calls */
+/* Protect descriptor ownership, never poll or read under the state lock. */
 static pthread_mutex_t g_diag_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* File descriptor for /dev/diag; -1 when closed */
 static int g_diag_fd = -1;
 
-/* Static read buffer to avoid repeated heap allocations */
+/* Closing the last writer wakes a polling reader via POLLHUP. A new session
+ * always gets a distinct pipe, even if the kernel reuses descriptor numbers. */
+static int g_wake_pipe[2] = {-1, -1};
+static uint64_t g_generation;
+#define DIAG_POLL_TIMEOUT_MS 250
+
+/* Only one reader can borrow this buffer. Close never needs the reader lock. */
+static pthread_mutex_t g_reader_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_read_buf[READ_BUF_CAPACITY];
 
 /* =======================================================================
  * JNI: nativeCheckDiagDevice
  *
  * Probes whether /dev/diag exists and is a character device.
- * Does not open the device — no root privileges required.
+ * Does not open the device - no root privileges required.
  *
  * @return JNI_TRUE if the DIAG character device is present
  * ======================================================================= */
@@ -144,7 +160,7 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeOpenDiag(
         return existing;
     }
 
-    int fd = open("/dev/diag", O_RDWR | O_CLOEXEC);
+    int fd = open("/dev/diag", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         int err = errno;
         LOGE("openDiag: open failed - %s", strerror(err));
@@ -177,6 +193,13 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeOpenDiag(
         }
     }
 
+    if (pipe2(g_wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        int err = errno;
+        close(fd);
+        pthread_mutex_unlock(&g_diag_mutex);
+        return -err;
+    }
+    ++g_generation;
     g_diag_fd = fd;
     LOGI("openDiag: success (fd=%d)", g_diag_fd);
     pthread_mutex_unlock(&g_diag_mutex);
@@ -196,6 +219,9 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeCloseDiag(
     pthread_mutex_lock(&g_diag_mutex);
     if (g_diag_fd >= 0) {
         LOGI("closeDiag: closing fd=%d", g_diag_fd);
+        close(g_wake_pipe[1]);
+        close(g_wake_pipe[0]);
+        g_wake_pipe[0] = g_wake_pipe[1] = -1;
         close(g_diag_fd);
         g_diag_fd = -1;
     }
@@ -205,7 +231,7 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeCloseDiag(
 /* =======================================================================
  * JNI: nativeReadDiag
  *
- * Performs a blocking read on /dev/diag and returns raw bytes to the
+ * Polls for at most 250 ms, then performs one nonblocking read for the
  * caller. The Qualcomm DIAG device produces frames in the format:
  *
  *   [type:u32] [count:u32] [length:u32] [payload ...] ...
@@ -213,7 +239,7 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeCloseDiag(
  * Parsing and CRC validation are handled on the Kotlin side
  * (DiagMessageParser).
  *
- * @return byte[] with raw DIAG data; empty array on zero-length read;
+ * @return byte[] with raw DIAG data; empty array if idle or interrupted;
  *         null if device is not open or on read error
  * ======================================================================= */
 JNIEXPORT jbyteArray JNICALL
@@ -221,40 +247,51 @@ Java_com_bp22intel_edgesentinel_diag_DiagBridge_nativeReadDiag(
     JNIEnv *env,
     jobject thiz __attribute__((unused)))
 {
-    pthread_mutex_lock(&g_diag_mutex);
-
-    if (g_diag_fd < 0) {
-        pthread_mutex_unlock(&g_diag_mutex);
-        return NULL;
-    }
-
-    ssize_t n = read(g_diag_fd, g_read_buf, READ_BUF_CAPACITY);
-
-    if (n == 0) {
-        pthread_mutex_unlock(&g_diag_mutex);
-        /* Interrupted / empty - return zero-length array, not null */
+    if (pthread_mutex_trylock(&g_reader_mutex) != 0) {
         return (*env)->NewByteArray(env, 0);
     }
 
-    if (n < 0) {
-        int err = errno;
-        LOGE("readDiag: error - %s", strerror(err));
+    jbyteArray out = NULL;
+    pthread_mutex_lock(&g_diag_mutex);
+    if (g_diag_fd < 0) {
         pthread_mutex_unlock(&g_diag_mutex);
+        pthread_mutex_unlock(&g_reader_mutex);
         return NULL;
     }
-
-    if (n == READ_BUF_CAPACITY) {
-        LOGW("readDiag: buffer full - possible truncation");
-    }
-
-    jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
-    if (out == NULL) {
-        pthread_mutex_unlock(&g_diag_mutex);
-        return NULL;  /* JVM OOM */
-    }
-
-    (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)g_read_buf);
+    /* Pin this open file description across close/reopen, not its fd number. */
+    uint64_t generation = g_generation;
+    int fd = fcntl(g_diag_fd, F_DUPFD_CLOEXEC, 0);
+    int wake = fcntl(g_wake_pipe[0], F_DUPFD_CLOEXEC, 0);
     pthread_mutex_unlock(&g_diag_mutex);
+    if (fd < 0 || wake < 0) goto done;
+
+    struct pollfd fds[] = {{fd, POLLIN, 0}, {wake, POLLIN, 0}};
+    int ready = poll(fds, 2, DIAG_POLL_TIMEOUT_MS);
+    ssize_t n = 0;
+    if (ready < 0 && errno != EINTR) goto done;
+    if (ready > 0) {
+        if (fds[1].revents || !(fds[0].revents & POLLIN)) goto done;
+        n = read(fd, g_read_buf, READ_BUF_CAPACITY);
+        if (n < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) goto done;
+            n = 0;
+        }
+    }
+
+    pthread_mutex_lock(&g_diag_mutex);
+    int current = g_diag_fd >= 0 && generation == g_generation;
+    pthread_mutex_unlock(&g_diag_mutex);
+    if (!current) goto done;
+    if (n == READ_BUF_CAPACITY) LOGW("readDiag: buffer full - possible truncation");
+    out = (*env)->NewByteArray(env, (jsize)n);
+    if (out != NULL && n > 0) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)g_read_buf);
+    }
+
+done:
+    if (fd >= 0) close(fd);
+    if (wake >= 0) close(wake);
+    pthread_mutex_unlock(&g_reader_mutex);
     return out;
 }
 

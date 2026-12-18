@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -58,14 +58,14 @@ data class NrCellSnapshot(
 enum class NrConnectionState {
     /** Device is connected to NR Standalone. */
     NR_SA,
-    /** Device is connected via EN-DC (NSA — NR as secondary). */
+    /** Device is connected via EN-DC (NSA - NR as secondary). */
     NR_NSA,
     /** Device is on NR NSA with mmWave carrier. */
     NR_NSA_MMWAVE,
     /** Device is on NR Advanced (carrier aggregation / higher tier). */
     NR_ADVANCED,
     /** Device is not connected to any NR network. */
-    NOT_ON_NR
+    NOT_ON_NR, UNKNOWN
 }
 
 /**
@@ -98,7 +98,7 @@ class NrMonitor @Inject constructor(
     private val _events = MutableSharedFlow<NrEvent>(extraBufferCapacity = 64)
     val events: SharedFlow<NrEvent> = _events.asSharedFlow()
 
-    private val _connectionState = MutableStateFlow(NrConnectionState.NOT_ON_NR)
+    private val _connectionState = MutableStateFlow(NrConnectionState.UNKNOWN)
     val connectionState: StateFlow<NrConnectionState> = _connectionState.asStateFlow()
 
     private val _nrCellHistory = mutableListOf<NrCellSnapshot>()
@@ -107,10 +107,10 @@ class NrMonitor @Inject constructor(
     private val maxHistorySize = 500
 
     private var lastPrimaryArfcn: Int = Int.MIN_VALUE
-    private var previousConnectionState: NrConnectionState = NrConnectionState.NOT_ON_NR
-    private var telephonyCallback: Any? = null
+    private var previousConnectionState: NrConnectionState = NrConnectionState.UNKNOWN
+    @Volatile private var telephonyCallback: Any? = null
     @Suppress("DEPRECATION")
-    private var phoneStateListener: PhoneStateListener? = null
+    @Volatile private var phoneStateListener: PhoneStateListener? = null
 
     /**
      * Returns a copy of the NR cell observation history.
@@ -123,30 +123,39 @@ class NrMonitor @Inject constructor(
      * Start monitoring NR cell info and connection state.
      */
     @Suppress("MissingPermission")
-    fun start() {
+    @Synchronized fun start() {
+        if (telephonyCallback != null || phoneStateListener != null) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             startApi31()
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startLegacy()
         }
-        // Below API 29 there is no CellInfoNr — nothing to monitor
+        // Below API 29 there is no CellInfoNr - nothing to monitor
     }
 
     /**
      * Stop monitoring and release telephony callbacks.
      */
-    fun stop() {
+    @Volatile private var displayAt = 0L
+    fun freshMode() = _connectionState.value.takeIf {
+        displayAt > 0 && android.os.SystemClock.elapsedRealtime() - displayAt in 0..60_000L
+    } ?: NrConnectionState.UNKNOWN
+
+    @Synchronized fun stop() {
+        displayAt = 0
+        lastPrimaryArfcn = Int.MIN_VALUE
+        previousConnectionState = NrConnectionState.UNKNOWN
+        _connectionState.value = NrConnectionState.UNKNOWN
+        synchronized(_nrCellHistory) { _nrCellHistory.clear() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            (telephonyCallback as? TelephonyCallback)?.let {
-                telephonyManager.unregisterTelephonyCallback(it)
-            }
+            val previous = telephonyCallback as? TelephonyCallback
             telephonyCallback = null
+            if (previous != null) telephonyManager.unregisterTelephonyCallback(previous)
         } else {
             @Suppress("DEPRECATION")
-            phoneStateListener?.let {
-                telephonyManager.listen(it, PhoneStateListener.LISTEN_NONE)
-            }
+            val previous = phoneStateListener
             phoneStateListener = null
+            if (previous != null) telephonyManager.listen(previous, PhoneStateListener.LISTEN_NONE)
         }
     }
 
@@ -159,15 +168,15 @@ class NrMonitor @Inject constructor(
             TelephonyCallback.DisplayInfoListener {
 
             override fun onCellInfoChanged(cellInfoList: MutableList<CellInfo>) {
-                handleCellInfoUpdate(cellInfoList)
+                if (telephonyCallback === this) handleCellInfoUpdate(cellInfoList)
             }
 
             override fun onDisplayInfoChanged(displayInfo: TelephonyDisplayInfo) {
-                handleDisplayInfoChanged(displayInfo)
+                if (telephonyCallback === this) handleDisplayInfoChanged(displayInfo)
             }
         }
-        telephonyCallback = callback
         telephonyManager.registerTelephonyCallback(context.mainExecutor, callback)
+        telephonyCallback = callback
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -176,11 +185,11 @@ class NrMonitor @Inject constructor(
         val listener = object : PhoneStateListener() {
             @Deprecated("Deprecated in Java")
             override fun onCellInfoChanged(cellInfoList: MutableList<CellInfo>?) {
-                cellInfoList?.let { handleCellInfoUpdate(it) }
+                if (phoneStateListener === this) cellInfoList?.let { handleCellInfoUpdate(it) }
             }
         }
-        phoneStateListener = listener
         telephonyManager.listen(listener, PhoneStateListener.LISTEN_CELL_INFO)
+        phoneStateListener = listener
     }
 
     private fun handleCellInfoUpdate(cellInfoList: List<CellInfo>) {
@@ -188,12 +197,18 @@ class NrMonitor @Inject constructor(
 
         val nrSnapshots = cellInfoList
             .filterIsInstance<CellInfoNr>()
-            .map { extractNrSnapshot(it) }
+            .mapNotNull { info ->
+                @Suppress("DEPRECATION")
+                val age = android.os.SystemClock.elapsedRealtimeNanos() - info.timeStamp
+                if (age !in 0..60_000_000_000L) return@mapNotNull null
+                extractNrSnapshot(info).copy(timestamp = System.currentTimeMillis() - age / 1_000_000)
+                    .takeIf { it.nci > 0 && com.bp22intel.edgesentinel.domain.model.validCid(it.nci) && it.ssRsrp in -160..-1 }
+            }
 
         if (nrSnapshots.isEmpty()) return
 
         // Track ARFCN changes on the primary (registered) NR cell
-        val primaryNr = nrSnapshots.firstOrNull { it.isRegistered } ?: nrSnapshots.first()
+        val primaryNr = nrSnapshots.singleOrNull { it.isRegistered } ?: return
         if (lastPrimaryArfcn != Int.MIN_VALUE && primaryNr.nrarfcn != lastPrimaryArfcn
             && primaryNr.nrarfcn != Int.MAX_VALUE
         ) {
@@ -205,7 +220,7 @@ class NrMonitor @Inject constructor(
 
         // Add to history
         synchronized(_nrCellHistory) {
-            _nrCellHistory.addAll(nrSnapshots)
+            _nrCellHistory.add(primaryNr)
             while (_nrCellHistory.size > maxHistorySize) {
                 _nrCellHistory.removeAt(0)
             }
@@ -257,6 +272,7 @@ class NrMonitor @Inject constructor(
             }
         }
 
+        displayAt = android.os.SystemClock.elapsedRealtime()
         if (newState != previousConnectionState) {
             _connectionState.value = newState
             _events.tryEmit(

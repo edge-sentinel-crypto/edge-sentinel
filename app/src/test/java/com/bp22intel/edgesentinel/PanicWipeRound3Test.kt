@@ -54,7 +54,7 @@ class PanicWipeRound3Test {
             cancelWorker = { throw IllegalStateException("wm boom") },
             writersActive = { true },                      // a writer job is still running
             closeDatabase = { closed = true },
-            wipe = { WipeResult.of(1, emptyList()) },
+            wipe = { throw AssertionError("Destructive callback ran before close") },
             writerDrainTimeoutMs = 200L, pollMs = 10L
         )
         val result = seq.run()

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -344,11 +344,16 @@ fun TravelModeScreen(
         item {
             SectionHeader(title = "Data Management")
         }
+        item {
+            val scope = travelState.scope()
+            Text(if (scope == null) "No trip selected" else "Selected trip: ${java.util.Date(scope.entryTimestamp)} to " +
+                (if (isActive) "now" else java.util.Date(scope.exitTimestamp).toString()), color = TextSecondary)
+        }
 
         item {
             Button(
                 onClick = { showExportDialog = true },
-                enabled = !isExporting && !isWiping,
+                enabled = !isExporting && !isWiping && travelState.scope() != null,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SurfaceVariant,
@@ -378,7 +383,7 @@ fun TravelModeScreen(
         item {
             Button(
                 onClick = { showWipeConfirm = true },
-                enabled = !isWiping && !isExporting,
+                enabled = !isWiping && !isExporting && travelState.scope() != null,
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SurfaceVariant,
@@ -444,9 +449,9 @@ private fun TravelModeToggleCard(
     val isActive = state.state != TravelState.INACTIVE
     val statusText = when (state.state) {
         TravelState.INACTIVE -> "Inactive"
-        TravelState.LEARNING -> "Learning (first 24h — heightened sensitivity)"
+        TravelState.LEARNING -> "Learning (first 24h - heightened sensitivity)"
         TravelState.ACTIVE -> "Active"
-        TravelState.EXITING -> "Exiting — review data before leaving"
+        TravelState.EXITING -> "Exiting - review data before leaving"
     }
     val statusColor = when (state.state) {
         TravelState.INACTIVE -> TextTertiary
@@ -775,7 +780,7 @@ private fun ExportDialog(
         text = {
             Column {
                 Text(
-                    "Data will be exported as AES-256-GCM encrypted JSON. " +
+                    "Only the selected trip will be exported as AES-256-GCM encrypted JSON. " +
                         "Enter a strong passphrase to protect the export.",
                     color = TextSecondary,
                     style = MaterialTheme.typography.bodySmall
@@ -861,7 +866,7 @@ private fun WipeConfirmDialog(
         },
         text = {
             Text(
-                "This will erase all baselines, alert history, and scan data collected " +
+                "This ends the trip and removes linked feedback, baselines, alerts and scan data collected " +
                     "during this trip. Settings and app configuration will be preserved.\n\n" +
                     "Consider exporting data first for post-trip analysis.",
                 color = TextPrimary

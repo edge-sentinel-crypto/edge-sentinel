@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  ~ Edge Sentinel — Cellular Threat Detection for Android
+  ~ Edge Sentinel - Cellular Threat Detection for Android
   ~ Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
   ~ Proprietary and source-available. See LICENSE.
   -->
@@ -17,11 +17,8 @@
     <!-- Network state -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Internet: ONLY used for DNS/TLS/captive-portal integrity checks.
-         These checks connect to well-known public resolvers (1.1.1.1, 8.8.8.8, 9.9.9.9)
-         and HTTPS endpoints (Google, Cloudflare) to validate DNS responses and TLS
-         certificate chains. NO user data, device identifiers, or telemetry is ever
-         transmitted. See detection/network/ for implementation details. -->
+    <!-- Automatic network integrity probes, map tiles and public tower downloads.
+         See README.md for destinations and network visibility. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Notifications and tactile alerts -->
@@ -37,13 +34,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
-    <!-- Edge Sentinel does NOT auto-start on boot and declares no boot receiver.
-         androidx.work (WorkManager) injects RECEIVE_BOOT_COMPLETED via manifest
-         merge for its AlarmManager-based rescheduling path. On minSdk 26 this app
-         uses the JobScheduler path, which persists periodic work across reboot
-         without this permission, so we strip the library-injected permission to
-         avoid an unused/orphan sensitive permission. -->
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove" />
+    <!-- WorkManager reschedules existing periodic work after reboot. This does
+         not start the monitoring foreground service from a boot receiver. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- BLE: mesh networking and tracker detection (location-associated scanning) -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
@@ -89,7 +82,11 @@
         <service
             android:name=".service.MonitoringService"
             android:exported="false"
-            android:foregroundServiceType="specialUse" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Continuous, user-visible cellular and wireless threat monitoring to alert the user to suspicious radio and network changes while the app is backgrounded." />
+        </service>
 
         <service
             android:name=".mesh.MeshService"

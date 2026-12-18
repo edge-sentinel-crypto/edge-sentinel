@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,6 +10,7 @@
 
 package com.bp22intel.edgesentinel.ui.onboarding
 
+import com.bp22intel.edgesentinel.service.FieldPolicy
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -102,7 +103,7 @@ private val permissionItems = listOf(
         icon = Icons.Default.LocationOn,
         name = "Location",
         reason = "Required to identify cell towers near you. Android ties cell tower data " +
-            "to location permissions — without this, Edge Sentinel cannot see which " +
+            "to location permissions - without this, Edge Sentinel cannot see which " +
             "towers your phone is connected to or detect rogue base stations."
     ),
     PermissionItem(
@@ -125,19 +126,19 @@ private val pages = listOf(
         icon = Icons.Default.Shield,
         title = "Cellular Threat Detection",
         description = "Edge Sentinel monitors your cellular environment in real-time, " +
-            "detecting fake base stations (IMSI catchers), network downgrades, silent SMS, " +
-            "and other surveillance threats."
+            "looking for signs of fake base stations, network downgrades " +
+            "and other surveillance threats. Stock Android cannot confirm Type-0 SMS."
     ),
     OnboardingPage(
         icon = Icons.Default.Lock,
         title = "Why These Permissions?",
-        description = "Every permission has a specific purpose. No data ever leaves your device.",
+        description = "Network checks use DNS and HTTPS. Online map tiles reveal your IP and viewed area. Network-Quiet blocks these and BLE mesh sharing. Manual tower downloads are separate.",
         isPermissionPage = true
     ),
     OnboardingPage(
         icon = Icons.Default.Notifications,
         title = "Understanding Alerts",
-        description = "GREEN means all clear — no threats detected. " +
+        description = "No findings only applies to active sensors. Missing coverage is not a safety verdict. " +
             "YELLOW indicates suspicious activity that may need investigation. " +
             "RED signals an active threat requiring immediate attention. " +
             "Tap any alert for detailed analysis and recommended actions."
@@ -236,7 +237,7 @@ fun OnboardingScreen(
             label = "onboarding_page"
         ) { page ->
             if (pages[page].isPermissionPage) {
-                // Detailed permission explanation page — scrollable
+                // Detailed permission explanation page - scrollable
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier
@@ -271,6 +272,9 @@ fun OnboardingScreen(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
+                    val quiet by FieldPolicy.quiet.collectAsStateWithLifecycle()
+                    Text("Network-Quiet Mode: " + if (quiet) "On" else "Off")
+                    androidx.compose.material3.Switch(checked = quiet, onCheckedChange = { FieldPolicy.setQuiet(context, it) })
                     permissionItems.forEach { item ->
                         Row(
                             modifier = Modifier
@@ -338,6 +342,12 @@ fun OnboardingScreen(
                         modifier = Modifier.padding(horizontal = 16.dp)
                     )
 
+                    if (page == 0) {
+                        val quiet by FieldPolicy.quiet.collectAsStateWithLifecycle()
+                        Text("Network-Quiet Mode: " + if (quiet) "On" else "Off")
+                        androidx.compose.material3.Switch(checked = quiet, onCheckedChange = { FieldPolicy.setQuiet(context, it) })
+                        Text("Keep on to block automatic network checks, online maps and mesh.", style = MaterialTheme.typography.bodySmall)
+                    }
                     // Show permission warning card after the permissions page
                     if (permissionsRequested && page == 2 && (deniedCritical.isNotEmpty() || deniedNiceToHave.isNotEmpty())) {
                         Spacer(modifier = Modifier.height(20.dp))

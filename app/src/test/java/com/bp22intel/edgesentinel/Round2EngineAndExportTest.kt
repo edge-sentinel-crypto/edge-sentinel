@@ -126,30 +126,17 @@ class Round2EngineAndExportTest {
 
     // ── NF4: a table-wipe failure is reported in WipeResult.errors ──────────
 
-    /** Context whose database path points at a file that cannot be opened. */
-    class BrokenDbContext : ContextWrapper(null) {
-        override fun getDatabasePath(name: String): File = dbFile!!
-        companion object { var dbFile: File? = null }
-    }
-
-    @Test fun wipeTableFailureIsReportedInErrors() {
-        val bad = File.createTempFile("edge_sentinel", ".db").apply {
-            writeText("this is not a sqlite database"); deleteOnExit()
-        }
-        BrokenDbContext.dbFile = bad
-        val ctx = allocateWithoutConstructor(BrokenDbContext::class.java)
-        val mgr = DataWipeManager(ctx)
-        val m = DataWipeManager::class.java.getDeclaredMethod("clearDatabaseTables",
-            WipeScope::class.java, Long::class.javaPrimitiveType, MutableList::class.java)
-        m.isAccessible = true
-        val errors = mutableListOf<String>()
-        val cleared = m.invoke(mgr, WipeScope.TRAVEL_DATA, 1_000L, errors) as Int
-        assertEquals(0, cleared)
-        assertTrue("table failure must be reported, got $errors", errors.isNotEmpty())
-        assertTrue(errors.first().startsWith("Failed to clear database tables"))
-        // WipeResult.success is derived from errors, so this wipe is a failure.
-        val result = com.bp22intel.edgesentinel.travel.WipeResult(errors.isEmpty(), cleared, errors)
-        assertFalse(result.success)
-        assertTrue(result.errors.isNotEmpty())
+    @Test fun wipeTableFailureAbortsWithoutCommit() {
+        val calls = mutableListOf<String>()
+        val db = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader,
+            arrayOf(androidx.sqlite.db.SupportSQLiteDatabase::class.java)) { _, method, _ ->
+            calls += method.name
+            if (method.name == "execSQL") error("DB write failure")
+            null
+        } as androidx.sqlite.db.SupportSQLiteDatabase
+        val trip = com.bp22intel.edgesentinel.travel.TripScope("test", 1000L, 2000L)
+        val failure = runCatching { DataWipeManager.clearDatabaseTables(db, trip) }.exceptionOrNull()
+        assertEquals("DB write failure", failure?.message)
+        assertEquals(listOf("beginTransaction", "execSQL", "endTransaction"), calls)
     }
 }

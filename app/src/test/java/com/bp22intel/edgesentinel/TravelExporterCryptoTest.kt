@@ -33,7 +33,7 @@ class TravelExporterCryptoTest {
     @Test fun blankPassphraseExportRejected() {
         for (p in listOf("", "   ")) {
             try {
-                exporter.exportEncrypted(p)
+                kotlinx.coroutines.runBlocking { exporter.exportEncrypted(p) }
                 fail("blank passphrase must be rejected")
             } catch (e: IllegalArgumentException) {
                 assertTrue(e.message!!.contains("passphrase"))

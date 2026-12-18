@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -32,7 +32,7 @@ import javax.inject.Singleton
  * - Redirect-based portals
  */
 @Singleton
-class CaptivePortalDetector @Inject constructor() {
+class CaptivePortalDetector @Inject constructor(@dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context) {
 
     companion object {
         /**
@@ -47,126 +47,51 @@ class CaptivePortalDetector @Inject constructor() {
 
         private const val CONNECT_TIMEOUT_MS = 10000
         private const val READ_TIMEOUT_MS = 5000
-        private const val EXPECTED_STATUS = 204
-
-        /** Patterns indicating JavaScript injection in captive portal pages. */
-        private val JS_INJECTION_PATTERNS = listOf(
-            "<script",
-            "javascript:",
-            "document.cookie",
-            "window.location",
-            "eval(",
-            "XMLHttpRequest",
-            "fetch(",
-            ".createElement('script')",
-            "navigator.userAgent",
-            "document.write"
-        )
     }
 
-    /**
-     * Runs captive portal detection using multiple check URLs.
-     */
-    suspend fun runCheck(): CaptivePortalResult = withContext(Dispatchers.IO) {
-        for (checkUrl in PORTAL_CHECK_URLS) {
-            val result = checkUrl(checkUrl)
-            if (result.captivePortalDetected) return@withContext result
+    suspend fun runCheck(route: ProbeRoute? = NetworkProbePolicy.capture(context)): CaptivePortalResult = withContext(Dispatchers.IO) {
+        fun unavailable() = CaptivePortalResult(captivePortalDetected = false, status = NetworkProbePolicy.unavailable)
+        if (route?.valid() != true) return@withContext unavailable()
+        val deadline = System.nanoTime() + 15_000_000_000L
+        for (url in PORTAL_CHECK_URLS) {
+            if (!route.valid() || System.nanoTime() >= deadline) break
+            val result = try {
+                val connection = route.network.openConnection(URL(url)) as HttpURLConnection
+                try {
+                    val remaining = ((deadline - System.nanoTime()) / 1_000_000).toInt().coerceAtLeast(1)
+                    connection.connectTimeout = minOf(remaining, CONNECT_TIMEOUT_MS)
+                    connection.readTimeout = minOf(remaining, READ_TIMEOUT_MS)
+                    connection.instanceFollowRedirects = false
+                    route.requireActive()
+                    val code = connection.responseCode
+                    when (code) {
+                        204 -> CaptivePortalResult(captivePortalDetected = false, httpStatusCode = code)
+                        in 300..399 -> CaptivePortalResult(captivePortalDetected = true,
+                            portalUrl = connection.getHeaderField("Location"), httpStatusCode = code)
+                        200 -> {
+                            // Active content is normal for a login page, not proof of modification.
+                            val prefix = connection.inputStream.use { readPortalPrefix(it, deadline) }
+                            CaptivePortalResult(captivePortalDetected = true, portalUrl = url,
+                                activeContent = prefix.contains("<script", true), httpStatusCode = code)
+                        }
+                        else -> unavailable()
+                    }
+                } finally { connection.disconnect() }
+            } catch (_: Exception) { unavailable() }
+            if (!route.valid()) return@withContext unavailable()
+            if (result.status != ProbeStatus.INCONCLUSIVE) return@withContext result
         }
-
-        // All checks passed — no captive portal
-        CaptivePortalResult(
-            captivePortalDetected = false
-        )
+        unavailable()
     }
+}
 
-    /**
-     * Checks a single captive portal detection URL.
-     */
-    private fun checkUrl(urlString: String): CaptivePortalResult {
-        return try {
-            val url = URL(urlString)
-            val connection = url.openConnection() as HttpURLConnection
-            connection.connectTimeout = CONNECT_TIMEOUT_MS
-            connection.readTimeout = READ_TIMEOUT_MS
-            connection.instanceFollowRedirects = false
-            connection.requestMethod = "GET"
-            // Mimic a plain browser user-agent to detect portals that only trigger
-            // for real browsers
-            connection.setRequestProperty("User-Agent", "Mozilla/5.0")
-
-            try {
-                connection.connect()
-                val statusCode = connection.responseCode
-
-                when {
-                    statusCode == EXPECTED_STATUS -> {
-                        // No captive portal
-                        CaptivePortalResult(
-                            captivePortalDetected = false,
-                            httpStatusCode = statusCode
-                        )
-                    }
-                    statusCode in 300..399 -> {
-                        // Redirect — likely a captive portal
-                        val redirectUrl = connection.getHeaderField("Location")
-                        CaptivePortalResult(
-                            captivePortalDetected = true,
-                            portalUrl = redirectUrl,
-                            httpStatusCode = statusCode
-                        )
-                    }
-                    statusCode == 200 -> {
-                        // Got a 200 instead of 204 — captive portal injected content
-                        val body = try {
-                            connection.inputStream.bufferedReader()
-                                .use { it.readText().take(8192) }
-                        } catch (_: Exception) { "" }
-
-                        val jsInjection = detectJsInjection(body)
-
-                        CaptivePortalResult(
-                            captivePortalDetected = true,
-                            portalUrl = urlString,
-                            jsInjectionDetected = jsInjection,
-                            injectionDetails = if (jsInjection) {
-                                "JavaScript detected in captive portal response"
-                            } else null,
-                            httpStatusCode = statusCode
-                        )
-                    }
-                    statusCode == 429 || statusCode in 500..599 -> {
-                        // Transient rate limit or server error is inconclusive, not a captive portal
-                        CaptivePortalResult(
-                            captivePortalDetected = false,
-                            httpStatusCode = statusCode
-                        )
-                    }
-                    else -> {
-                        CaptivePortalResult(
-                            captivePortalDetected = true,
-                            httpStatusCode = statusCode
-                        )
-                    }
-                }
-            } finally {
-                connection.disconnect()
-            }
-        } catch (e: Exception) {
-            // Connection failure may itself indicate a captive portal blocking traffic
-            CaptivePortalResult(
-                captivePortalDetected = false
-            )
-        }
+internal fun readPortalPrefix(stream: java.io.InputStream, deadline: Long): String {
+    val data = ByteArray(8192)
+    var size = 0
+    while (size < data.size && System.nanoTime() < deadline) {
+        val n = stream.read(data, size, data.size - size)
+        if (n <= 0) break
+        size += n
     }
-
-    /**
-     * Checks response body for JavaScript injection patterns.
-     */
-    private fun detectJsInjection(body: String): Boolean {
-        if (body.isBlank()) return false
-        val lowerBody = body.lowercase()
-        return JS_INJECTION_PATTERNS.any { pattern ->
-            lowerBody.contains(pattern.lowercase())
-        }
-    }
+    return String(data, 0, size, Charsets.UTF_8)
 }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -231,19 +231,22 @@ class TowerDatabaseViewModel @Inject constructor(
         }
     }
 
-    private fun buildCountryItemsFromManifest(
+    private suspend fun buildCountryItemsFromManifest(
         manifest: MirrorManifest,
         installedMccs: Set<Int>
     ): List<CountryItemUiState> {
         val baseItems = mutableListOf<CountryItemUiState>()
         val otherItems = mutableListOf<CountryItemUiState>()
 
+        val metadata = towerDatabaseManager.generations()
         for (entry in manifest.countries) {
             val isBase = TowerDatabaseManager.isBaseCountry(entry.iso2)
             val anyMccInstalled = entry.mccs.any { it in installedMccs }
             val allMccsInstalled = entry.mccs.isNotEmpty() && entry.mccs.all { it in installedMccs }
             val isInstalled = anyMccInstalled
-            val installedDate = if (isInstalled) towerDatabaseManager.getInstalledDate(entry.iso2) else null
+            val active = entry.mccs.mapNotNull { metadata[it] }
+            val installedDate = if (active.isNotEmpty() && active.none { it.partial } && active.map { it.generationId }.distinct().size == 1)
+                active.first().dataDate else null
             val status = if (isBase) {
                 if (isInstalled) CountryInstallStatus.INSTALLED else CountryInstallStatus.NOT_INSTALLED
             } else {
@@ -260,7 +263,7 @@ class TowerDatabaseViewModel @Inject constructor(
                 iso2 = entry.iso2,
                 name = entry.name,
                 mccs = entry.mccs,
-                towerCount = entry.rows,
+                towerCount = if (active.isEmpty()) entry.rows else active.sumOf { it.uniqueRows },
                 bytes = entry.bytes,
                 manifestDataDate = entry.dataDate,
                 installedDataDate = installedDate,
@@ -304,10 +307,10 @@ class TowerDatabaseViewModel @Inject constructor(
                     _isOffline.value = true
                     // Keep the complete manifest-backed list when a refresh fails after a
                     // successful load. This preserves real ISO codes and installed dates.
-                    if (_rawCountries.value.isNotEmpty()) return@launch
+                    // Always recompute installation state from Room.
 
                     // Try locally cached manifest JSON before falling back to synthetic MCC entries
-                    val diskManifest = withContext(ioDispatcher) { loadCachedManifestFromDisk() }
+                    val diskManifest = currentManifest ?: withContext(ioDispatcher) { loadCachedManifestFromDisk() }
                     if (diskManifest != null) {
                         currentManifest = diskManifest
                         _rawCountries.value = buildCountryItemsFromManifest(diskManifest, installedMccs)
@@ -318,6 +321,7 @@ class TowerDatabaseViewModel @Inject constructor(
                     val installedDb = withContext(ioDispatcher) {
                         towerDatabaseManager.getInstalledCountries().filter { it.isInstalled }
                     }
+                    val metadata = towerDatabaseManager.generations()
                     val grouped = installedDb.groupBy { c ->
                         when (c.mcc) {
                             in TowerDatabaseManager.US_MCCS -> "US"
@@ -332,7 +336,9 @@ class TowerDatabaseViewModel @Inject constructor(
                             else -> "MCC-${mccs.joinToString("-")}"
                         }
                         val isBase = TowerDatabaseManager.isBaseCountry(iso2)
-                        val installedDate = towerDatabaseManager.getInstalledDate(iso2)
+                        val installedDate = mccs.mapNotNull { metadata[it] }.takeIf { rows ->
+                            rows.none { it.partial } && rows.map { it.generationId }.distinct().size == 1
+                        }?.firstOrNull()?.dataDate
                         CountryItemUiState(
                             iso2 = iso2,
                             name = entries.first().countryName,
@@ -343,7 +349,7 @@ class TowerDatabaseViewModel @Inject constructor(
                             installedDataDate = installedDate,
                             isBase = isBase,
                             isInstalled = true,
-                            status = CountryInstallStatus.INSTALLED
+                            status = computeCountryStatus(true, installedDate, null, isBase = isBase)
                         )
                     }
                     _rawCountries.value = items.sortedBy { if (it.isBase) 0 else 1 }
@@ -538,12 +544,15 @@ class TowerDatabaseViewModel @Inject constructor(
     }
 
     suspend fun downloadAndImportCountry(entry: CountryManifestEntry): Result<Unit> {
-        // Storage preflight check before downloading or expanding into SQLite + WAL
+        // These limits also bound arithmetic on remote manifest values.
+        if (entry.bytes !in 1..536870912L || entry.rows !in 1..20_000_000 || entry.mccs.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Invalid country manifest size or coverage"))
+        }
         val requiredCacheBytes = (entry.bytes * 1.5).toLong() + 32L * 1024L * 1024L
         val requiredDbBytes = maxOf(entry.rows * 260L, entry.bytes * 6L) + 64L * 1024L * 1024L
         val hasSpace = withContext(ioDispatcher) {
             towerDatabaseManager.hasEnoughStorage(requiredCacheBytes, context.cacheDir) &&
-                towerDatabaseManager.hasEnoughStorage(requiredDbBytes)
+                towerDatabaseManager.hasEnoughStorage(requiredDbBytes + requiredCacheBytes)
         }
         if (!hasSpace) {
             return Result.failure(
@@ -560,24 +569,8 @@ class TowerDatabaseViewModel @Inject constructor(
             is MirrorDownloadResult.Success -> {
                 val tempFile = mirrorResult.tempFile
                 try {
-                    val importStamp = System.currentTimeMillis()
-                    val importedCount = withContext(ioDispatcher) {
-                        FileInputStream(tempFile).use { fis ->
-                            BufferedInputStream(fis).use { buffered ->
-                                GZIPInputStream(buffered).use { gzipStream ->
-                                    towerDatabaseManager.importFromCsv(
-                                        inputStream = gzipStream,
-                                        filterMcc = null,
-                                        importTimestamp = importStamp
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (importedCount > 0) {
-                        withContext(ioDispatcher) {
-                            towerDatabaseManager.deleteStaleTowers(entry.mccs, importStamp)
-                        }
+                    withContext(ioDispatcher) {
+                        FileInputStream(tempFile).use { towerDatabaseManager.importCountry(it, entry) }
                     }
                     towerDatabaseManager.setInstalledDate(entry.iso2, entry.dataDate)
                     return Result.success(Unit)
@@ -600,66 +593,16 @@ class TowerDatabaseViewModel @Inject constructor(
                     return Result.failure(Exception("Mirror download failed: ${mirrorResult.message}"))
                 }
 
-                val succeededMccs = mutableListOf<Int>()
-                val failedMccs = linkedMapOf<Int, String>()
-
-                for ((index, mcc) in entry.mccs.withIndex()) {
-                    try {
-                        when (val ociResult = withContext(ioDispatcher) { openCelliDApi.download(mcc, token) }) {
-                            is DownloadResult.Success -> {
-                                val mccStamp = System.currentTimeMillis()
-                                val importedCount = withContext(ioDispatcher) {
-                                    ociResult.stream.use { stream ->
-                                        towerDatabaseManager.importFromCsv(
-                                            inputStream = stream,
-                                            filterMcc = mcc,
-                                            importTimestamp = mccStamp
-                                        )
-                                    }
-                                }
-                                if (importedCount > 0) {
-                                    withContext(ioDispatcher) {
-                                        towerDatabaseManager.deleteStaleTowers(listOf(mcc), mccStamp)
-                                    }
-                                    succeededMccs.add(mcc)
-                                } else {
-                                    failedMccs[mcc] = "No valid tower rows imported"
-                                }
-                            }
-                            is DownloadResult.Failure -> {
-                                failedMccs[mcc] = ociResult.message
-                                if (ociResult.isRateLimit) {
-                                    for (remainingMcc in entry.mccs.drop(index + 1)) {
-                                        failedMccs[remainingMcc] = "Skipped due to rate limit"
-                                    }
-                                    break
-                                }
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        failedMccs[mcc] = e.message ?: "Import failed"
-                    }
-                }
-
-                if (failedMccs.isEmpty() && succeededMccs.size == entry.mccs.size && entry.mccs.isNotEmpty()) {
+                return try {
+                    towerDatabaseManager.removeInstalledDate(entry.iso2)
+                    towerDatabaseManager.importDirect(entry) { openCelliDApi.download(it, token) }
                     towerDatabaseManager.setInstalledDate(entry.iso2, LocalDate.now().toString())
-                    return Result.success(Unit)
+                    Result.success(Unit)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Result.failure(e)
                 }
-
-                if (succeededMccs.isNotEmpty()) {
-                    val failedSummary = failedMccs.entries.joinToString(", ") { "${it.key} (${it.value})" }
-                    return Result.failure(
-                        Exception(
-                            "Partial install for ${entry.name}: succeeded MCCs ${succeededMccs.joinToString(", ")}; " +
-                                "failed MCCs $failedSummary"
-                        )
-                    )
-                }
-
-                val ociMsg = failedMccs.values.firstOrNull() ?: "OpenCelliD fallback failed"
-                return Result.failure(Exception("Mirror failed (${mirrorResult.message}), OpenCelliD fallback failed: $ociMsg"))
             }
         }
     }
@@ -675,46 +618,18 @@ class TowerDatabaseViewModel @Inject constructor(
         return prefs.getString(PREFS_KEY_TOKEN, null)?.takeIf { it.isNotBlank() }
     }
 
-    fun importFromUri(uri: Uri, filterMcc: Int? = null) {
-        if (_downloadingCountry.value != null) return
-        if (!downloadRunGuard.compareAndSet(false, true)) return
-
-        viewModelScope.launch {
-            try {
-                _error.value = null
-                _isLoading.value = true
-                val importedCount = withContext(ioDispatcher) {
-                    val inputStream = context.contentResolver.openInputStream(uri)
-                        ?: throw IllegalStateException("Could not open file")
-                    inputStream.use { stream ->
-                        towerDatabaseManager.importFromCsv(stream, filterMcc)
-                    }
-                }
-                loadCountryList()
-                loadTotalTowerCount()
-                _importSuccess.value = "Imported %,d towers".format(java.util.Locale.US, importedCount)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _error.value = "Import failed: ${e.message}"
-            } finally {
-                _isLoading.value = false
-                downloadRunGuard.set(false)
-            }
-        }
-    }
-
-    fun importFromCsv(inputStream: InputStream, filterMcc: Int? = null) {
-        if (_downloadingCountry.value != null) return
-        if (!downloadRunGuard.compareAndSet(false, true)) return
-
+    fun importFromUri(uri: android.net.Uri, manifest: android.net.Uri? = null) {
+        if (_downloadingCountry.value != null || !downloadRunGuard.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
                 _error.value = null
                 _isLoading.value = true
                 withContext(ioDispatcher) {
-                    inputStream.use { stream ->
-                        towerDatabaseManager.importFromCsv(stream, filterMcc)
+                    if (manifest != null) {
+                        com.bp22intel.edgesentinel.detection.tower.OfflineTowerPackImporter(context, towerDatabaseManager)
+                            .importPack(manifest, uri)
+                    } else {
+                        requireNotNull(context.contentResolver.openInputStream(uri)).use { towerDatabaseManager.importFromCsv(it) }
                     }
                 }
                 loadCountryList()

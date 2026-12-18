@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -19,11 +19,11 @@ fun interface ProcessRestarter {
 
 class DefaultProcessRestarter(private val context: Context) : ProcessRestarter {
     override fun restartProcess() {
-        val launch = context.packageManager?.getLaunchIntentForPackage(context.packageName)
-        val component = launch?.component
-        if (component != null) {
-            context.startActivity(Intent.makeRestartActivityTask(component))
+        try {
+            val launch = context.packageManager?.getLaunchIntentForPackage(context.packageName)
+            launch?.component?.let { context.startActivity(Intent.makeRestartActivityTask(it)) }
+        } finally {
+            Runtime.getRuntime().exit(0)
         }
-        Runtime.getRuntime().exit(0)
     }
 }

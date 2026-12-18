@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -92,7 +92,7 @@ open class DefaultOpenCelliDApi @Inject constructor() : OpenCelliDApi {
 
                 if (!isGzip) {
                     val body = try {
-                        buffered.use { it.bufferedReader(Charsets.UTF_8).readText() }
+                        errorPreview(buffered)
                     } catch (_: Exception) {
                         ""
                     }
@@ -122,7 +122,10 @@ open class DefaultOpenCelliDApi @Inject constructor() : OpenCelliDApi {
                     FileOutputStream(tempFile).use { output ->
                         val buffer = ByteArray(65536)
                         var bytesRead: Int
+                        var total = 0L
                         while (input.read(buffer).also { bytesRead = it } != -1) {
+                            total += bytesRead
+                            require(total <= 536870912L) { "Compressed country archive too large" }
                             output.write(buffer, 0, bytesRead)
                         }
                         output.flush()
@@ -131,9 +134,11 @@ open class DefaultOpenCelliDApi @Inject constructor() : OpenCelliDApi {
 
                 // Verify gzip header is readable before handing off stream
                 val fileToReturn = tempFile
+                val compressed = BufferedInputStream(FileInputStream(fileToReturn))
                 val gzipStream = try {
-                    GZIPInputStream(BufferedInputStream(FileInputStream(fileToReturn)))
+                    GZIPInputStream(compressed)
                 } catch (e: Exception) {
+                    compressed.close()
                     fileToReturn.delete()
                     throw IOException("Corrupt gzip archive for MCC $mcc: ${e.message}", e)
                 }
@@ -175,6 +180,17 @@ open class DefaultOpenCelliDApi @Inject constructor() : OpenCelliDApi {
         }
     }
 
+    private fun errorPreview(stream: InputStream): String = stream.use {
+        val bytes = ByteArray(8192)
+        var offset = 0
+        while (offset < bytes.size) {
+            val n = it.read(bytes, offset, bytes.size - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        String(bytes, 0, offset, Charsets.UTF_8)
+    }
+
     fun parseResponse(responseCode: Int, stream: InputStream): DownloadResult {
         val buffered = BufferedInputStream(stream, 8192)
         buffered.mark(4)
@@ -184,6 +200,7 @@ open class DefaultOpenCelliDApi @Inject constructor() : OpenCelliDApi {
 
         if (isGzip) {
             if (responseCode !in 200..299) {
+                buffered.close()
                 return DownloadResult.Failure(
                     message = "HTTP $responseCode",
                     isRateLimit = responseCode == 429,
@@ -197,7 +214,7 @@ open class DefaultOpenCelliDApi @Inject constructor() : OpenCelliDApi {
         // Not gzip -> read as error body
         buffered.reset()
         val body = try {
-            buffered.bufferedReader(Charsets.UTF_8).readText()
+            errorPreview(buffered)
         } catch (_: Exception) {
             ""
         }

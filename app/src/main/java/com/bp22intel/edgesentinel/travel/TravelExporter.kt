@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -14,20 +14,25 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
-import org.json.JSONArray
-import org.json.JSONObject
+import android.database.Cursor
+import androidx.room.withTransaction
+import com.bp22intel.edgesentinel.data.WipeInProgress
+import com.bp22intel.edgesentinel.data.local.EdgeSentinelDatabase
+import kotlinx.coroutines.*
 import java.io.File
 import java.security.SecureRandom
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
-class TravelExporter(private val context: Context) {
+sealed interface ExportResult {
+    data class Success(val uri: Uri, val counts: Map<String, Int>) : ExportResult
+    data class Failure(val reason: String) : ExportResult
+}
+
+class TravelExporter(private val context: Context, private val database: EdgeSentinelDatabase) {
 
     companion object {
         private const val AES_KEY_SIZE = 256
@@ -49,16 +54,7 @@ class TravelExporter(private val context: Context) {
         internal const val CELLS_EXPORT_SQL =
             "SELECT id, cid, lac_tac, mcc, mnc, signal_strength, network_type, " +
                 "latitude, longitude, first_seen, last_seen, times_seen, earfcn, pci " +
-                "FROM cells ORDER BY last_seen DESC"
-    }
-
-    /** NF2: errors met while gathering export data; written into the export and logged. */
-    private val gatherErrors = mutableListOf<String>()
-
-    private fun recordGatherError(section: String, e: Exception) {
-        val msg = "$section: ${e.javaClass.simpleName}: ${e.message}"
-        gatherErrors.add(msg)
-        try { android.util.Log.w(TAG, "Export gather failed: $msg", e) } catch (_: Throwable) {}
+                "FROM cells WHERE first_seen >= ? AND last_seen <= ? AND first_seen <= last_seen ORDER BY last_seen DESC,id DESC"
     }
 
     internal fun deriveKey(passphrase: String, salt: ByteArray): SecretKeySpec {
@@ -75,27 +71,120 @@ class TravelExporter(private val context: Context) {
         }
     }
 
-    fun exportEncrypted(passphrase: String): Uri? {
+    suspend fun exportEncrypted(passphrase: String, includeAllHistory: Boolean = false): ExportResult {
         require(passphrase.isNotBlank()) { "A passphrase is required; plaintext export is not allowed" }
-        val exportData = gatherExportData()
-        val jsonBytes = exportData.toString(2).toByteArray(Charsets.UTF_8)
-        val encrypted = encrypt(jsonBytes, passphrase)
-
-        val exportDir = File(context.filesDir, EXPORT_DIR)
-        exportDir.mkdirs()
-
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val exportFile = File(exportDir, "es_travel_export_$timestamp.enc")
-        exportFile.writeBytes(encrypted)
-
-        return FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            exportFile
-        )
+        return withContext(Dispatchers.IO) {
+            try {
+                WipeInProgress.access {
+                    val trip = if (includeAllHistory) null else TravelMode.selectedTrip(context)
+                        ?: return@access ExportResult.Failure("No valid trip selected")
+                    val now = System.currentTimeMillis()
+                    val start = trip?.entryTimestamp ?: Long.MIN_VALUE
+                    val end = trip?.exitTimestamp ?: now
+                    val dir = File(context.filesDir, EXPORT_DIR).apply { mkdirs() }
+                    val temp = File.createTempFile("es_", ".pending", dir)
+                    val output = File(dir, "${temp.nameWithoutExtension}.enc")
+                    val counts = linkedMapOf<String, Int>()
+                    try {
+                        val random = SecureRandom()
+                        val salt = ByteArray(SALT_LENGTH).also(random::nextBytes)
+                        val iv = ByteArray(GCM_IV_LENGTH).also(random::nextBytes)
+                        val key = deriveKey(passphrase, salt)
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH, iv))
+                        cipher.updateAAD(FILE_HEADER)
+                        val job = currentCoroutineContext()
+                        temp.outputStream().use { file ->
+                            file.write(FILE_HEADER + salt + iv)
+                            val sink = object : java.io.OutputStream() {
+                                var size = 0L
+                                override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+                                override fun write(b: ByteArray, off: Int, len: Int) {
+                                    size += len
+                                    // Some GCM providers buffer decryption until tag verification.
+                                    check(size <= 32L * 1024 * 1024) { "Export exceeds verified package limit" }
+                                    cipher.update(b, off, len)?.let(file::write)
+                                }
+                            }
+                            val json = android.util.JsonWriter(sink.bufferedWriter())
+                            database.withTransaction {
+                                val db = database.openHelper.writableDatabase
+                                val summary = sortedMapOf<String, Int>()
+                                json.beginObject().name("export_version").value(2L)
+                                    .name("app_version").value(getAppVersion()).name("schema").value(db.version.toLong())
+                                    .name("export_timestamp").value(now).name("export_date").value(java.time.Instant.ofEpochMilli(now).toString())
+                                    .name("include_all_history").value(includeAllHistory)
+                                    .name("trip_id").value(trip?.tripId).name("from").value(start).name("through").value(end)
+                                fun section(name: String, sql: String) {
+                                    var count = 0
+                                    json.name(name).beginArray()
+                                    db.query(sql, arrayOf(start, end)).use { cursor ->
+                                        while (cursor.moveToNext()) {
+                                            job.ensureActive()
+                                            if (name == "alerts") {
+                                                val type = cursor.getString(cursor.getColumnIndexOrThrow("threat_type"))
+                                                summary[type] = (summary[type] ?: 0) + 1
+                                            }
+                                            json.beginObject()
+                                            for (i in 0 until cursor.columnCount) {
+                                                json.name(cursor.getColumnName(i))
+                                                when (cursor.getType(i)) {
+                                                    Cursor.FIELD_TYPE_NULL -> json.nullValue()
+                                                    Cursor.FIELD_TYPE_INTEGER -> json.value(cursor.getLong(i))
+                                                    Cursor.FIELD_TYPE_FLOAT -> json.value(cursor.getDouble(i))
+                                                    Cursor.FIELD_TYPE_STRING -> json.value(cursor.getString(i))
+                                                    else -> error("Unsupported field in $name")
+                                                }
+                                            }
+                                            json.endObject()
+                                            count++
+                                        }
+                                    }
+                                    counts[name] = count
+                                    json.endArray()
+                                }
+                                section("alerts", "SELECT * FROM alerts WHERE timestamp BETWEEN ? AND ? ORDER BY timestamp DESC,id DESC")
+                                section("scans", "SELECT * FROM scans WHERE timestamp BETWEEN ? AND ? ORDER BY timestamp DESC,id DESC")
+                                // A lifetime aggregate spanning the trip boundary is not a trip observation.
+                                section("cell_towers", CELLS_EXPORT_SQL)
+                                check(summary.values.sum() == counts.getValue("alerts"))
+                                json.name("threat_summary").beginObject()
+                                summary.forEach { (k, n) -> json.name(k).value(n.toLong()) }
+                                json.endObject().name("counts").beginObject()
+                                counts.forEach { (k, n) -> json.name(k).value(n.toLong()) }
+                                json.endObject().endObject()
+                                json.flush()
+                            }
+                            file.write(cipher.doFinal())
+                            file.fd.sync()
+                        }
+                        val verify = Cipher.getInstance("AES/GCM/NoPadding")
+                        verify.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LENGTH, iv))
+                        verify.updateAAD(FILE_HEADER)
+                        java.io.DataInputStream(temp.inputStream()).use { input ->
+                            val header = FILE_HEADER + salt + iv
+                            check(ByteArray(header.size).also(input::readFully).contentEquals(header))
+                            val buffer = ByteArray(65536)
+                            while (true) {
+                                job.ensureActive()
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                verify.update(buffer, 0, n)?.fill(0)
+                            }
+                            verify.doFinal().fill(0)
+                        }
+                        java.nio.file.Files.move(temp.toPath(), output.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", output)
+                        ExportResult.Success(uri, counts)
+                    } catch (e: Exception) {
+                        output.delete()
+                        throw e
+                    } finally { temp.delete() }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { ExportResult.Failure("Required section or archive verification failed (${e.javaClass.simpleName})") }
+        }
     }
-
-    // exportPlaintext() removed (F5): exports must always be encrypted.
 
     fun createShareIntent(uri: Uri, encrypted: Boolean): Intent {
         return Intent(Intent.ACTION_SEND).apply {
@@ -104,135 +193,6 @@ class TravelExporter(private val context: Context) {
             putExtra(Intent.EXTRA_SUBJECT, "Edge Sentinel Travel Data Export")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-    }
-
-    private fun gatherExportData(): JSONObject {
-        val root = JSONObject()
-        root.put("export_version", 1)
-        root.put("app_version", getAppVersion())
-        root.put("export_timestamp", System.currentTimeMillis())
-        root.put("export_date", SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date()))
-
-        // Export alerts from database
-        root.put("alerts", gatherAlerts())
-
-        // Export scan logs
-        root.put("scans", gatherScans())
-
-        // Export detected threats summary
-        root.put("threat_summary", gatherThreatSummary())
-
-        // Export cell tower observations
-        root.put("cell_towers", gatherCellTowers())
-
-        // NF2: gather failures are reported in the export, never dropped.
-        root.put("export_errors", JSONArray(gatherErrors.toList()))
-
-        return root
-    }
-
-    private fun openAppDatabase(): android.database.sqlite.SQLiteDatabase? {
-        val candidates = listOf(
-            context.getDatabasePath("edge_sentinel.db"),
-            context.getDatabasePath("edge_sentinel_database")
-        )
-        for (f in candidates) {
-            if (f.exists()) {
-                try {
-                    return android.database.sqlite.SQLiteDatabase.openDatabase(
-                        f.absolutePath, null,
-                        android.database.sqlite.SQLiteDatabase.OPEN_READONLY
-                    )
-                } catch (_: Exception) {
-                    // Try next candidate
-                }
-            }
-        }
-        return null
-    }
-
-    private fun gatherAlerts(): JSONArray {
-        val alerts = JSONArray()
-        try {
-            openAppDatabase()?.use { db ->
-                val cursor = db.rawQuery("SELECT * FROM alerts ORDER BY timestamp DESC", null)
-                cursor.use { c ->
-                    while (c.moveToNext()) {
-                        val alert = JSONObject()
-                        for (i in 0 until c.columnCount) {
-                            alert.put(c.getColumnName(i), c.getString(i) ?: "")
-                        }
-                        alerts.put(alert)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            recordGatherError("alerts", e)
-        }
-        return alerts
-    }
-
-    private fun gatherScans(): JSONArray {
-        val scans = JSONArray()
-        try {
-            openAppDatabase()?.use { db ->
-                val cursor = db.rawQuery("SELECT * FROM scans ORDER BY timestamp DESC", null)
-                cursor.use { c ->
-                    while (c.moveToNext()) {
-                        val scan = JSONObject()
-                        for (i in 0 until c.columnCount) {
-                            scan.put(c.getColumnName(i), c.getString(i) ?: "")
-                        }
-                        scans.put(scan)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            recordGatherError("scans", e)
-        }
-        return scans
-    }
-
-    private fun gatherCellTowers(): JSONArray {
-        val towers = JSONArray()
-        try {
-            openAppDatabase()?.use { db ->
-                // NF2: the Room table is `cells` (schema 9.json), not `cell_towers`.
-                val cursor = db.rawQuery(CELLS_EXPORT_SQL, null)
-                cursor.use { c ->
-                    while (c.moveToNext()) {
-                        val tower = JSONObject()
-                        for (i in 0 until c.columnCount) {
-                            tower.put(c.getColumnName(i), c.getString(i) ?: "")
-                        }
-                        towers.put(tower)
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            recordGatherError("cell_towers", e)
-        }
-        return towers
-    }
-
-    private fun gatherThreatSummary(): JSONObject {
-        val summary = JSONObject()
-        try {
-            openAppDatabase()?.use { db ->
-                val cursor = db.rawQuery(
-                    "SELECT threat_type, COUNT(*) as count FROM alerts GROUP BY threat_type",
-                    null
-                )
-                cursor.use { c ->
-                    while (c.moveToNext()) {
-                        summary.put(c.getString(0) ?: "unknown", c.getInt(1))
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            recordGatherError("threat_summary", e)
-        }
-        return summary
     }
 
     fun encrypt(data: ByteArray, passphrase: String): ByteArray {

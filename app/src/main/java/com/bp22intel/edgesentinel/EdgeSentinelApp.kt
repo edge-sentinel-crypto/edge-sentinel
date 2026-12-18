@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -13,12 +13,8 @@ package com.bp22intel.edgesentinel
 import android.app.Application
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
-import com.bp22intel.edgesentinel.data.local.dao.AlertDao
-import com.bp22intel.edgesentinel.data.local.dao.ScanDao
-import com.bp22intel.edgesentinel.detection.bluetooth.BleDeviceTracker
 import com.bp22intel.edgesentinel.detection.tower.TowerDatabaseManager
 import com.bp22intel.edgesentinel.notification.NotificationChannels
-import com.bp22intel.edgesentinel.service.ScanWorker
 import dagger.hilt.android.HiltAndroidApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,21 +31,11 @@ class EdgeSentinelApp : Application(), Configuration.Provider {
     @Inject
     lateinit var towerDatabaseManager: TowerDatabaseManager
 
-    @Inject
-    lateinit var alertDao: AlertDao
+    @Inject lateinit var maintenance: com.bp22intel.edgesentinel.service.RetentionMaintenance
 
-    @Inject
-    lateinit var scanDao: ScanDao
-
-    @Inject
-    lateinit var bleDeviceTracker: BleDeviceTracker
-
+    @Inject lateinit var monitoring: com.bp22intel.edgesentinel.service.MonitoringPolicy
+    @Inject lateinit var live: com.bp22intel.edgesentinel.service.LiveStatus
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    companion object {
-        /** Default alert retention: 7 days in milliseconds. */
-        const val DEFAULT_RETENTION_DAYS = 7
-    }
 
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
@@ -57,6 +43,10 @@ class EdgeSentinelApp : Application(), Configuration.Provider {
             .build()
 
     override fun onCreate() {
+        // Hilt injects the application in super.onCreate(). Recover before any DAO can open.
+        com.bp22intel.edgesentinel.travel.PendingPanicWipe.recover(this)
+        com.bp22intel.edgesentinel.service.FieldPolicy.load(this)
+        com.bp22intel.edgesentinel.ui.map.OfflineMbtilesManager.load(this)
         super.onCreate()
         NotificationChannels.createAll(this)
 
@@ -64,11 +54,8 @@ class EdgeSentinelApp : Application(), Configuration.Provider {
         // N4: not after a panic wipe (auto-start disabled until Settings re-enables it).
         // D1: the post-wipe suppression applies to this launch only.
         com.bp22intel.edgesentinel.service.MonitoringService.consumePanicSuppression(this)
-        if (!com.bp22intel.edgesentinel.service.MonitoringService.isAutoStartDisabled(this)) {
-            ScanWorker.enqueue(this)
-        }
-
-        // Auto-import bundled US tower database on first launch
+        live.observe()
+        monitoring.reconcile(visible = false)
         appScope.launch {
             try {
                 towerDatabaseManager.autoImportBundledData()
@@ -77,21 +64,9 @@ class EdgeSentinelApp : Application(), Configuration.Provider {
             }
         }
 
-        // Clean up old alerts, scan history, and stale BLE devices based on retention policy
+        com.bp22intel.edgesentinel.service.RetentionMaintenanceWorker.enqueue(this)
         appScope.launch {
-            try {
-                val retentionMs = DEFAULT_RETENTION_DAYS.toLong() * 24 * 60 * 60 * 1000
-                val cutoff = System.currentTimeMillis() - retentionMs
-                alertDao.deleteBefore(cutoff)
-                scanDao.deleteBefore(cutoff)
-                bleDeviceTracker.pruneOldDevices(retentionMs)
-                android.util.Log.d(
-                    "EdgeSentinelApp",
-                    "Retention cleanup: removed alerts, scans, and BLE devices older than $DEFAULT_RETENTION_DAYS days"
-                )
-            } catch (e: Exception) {
-                android.util.Log.e("EdgeSentinelApp", "Retention cleanup failed", e)
-            }
+            if (!maintenance.run()) android.util.Log.w("EdgeSentinelApp", "Retention deferred")
         }
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -163,7 +163,11 @@ fun WifiScreen(
         item { ConnectionStatusCard(uiState) }
 
         // Environment health score
-        item { EnvironmentHealthCard(uiState.healthScore, uiState.environmentAnalysis?.summary) }
+        item {
+            val analysis = uiState.environmentAnalysis
+            if (analysis != null && uiState.isScanning) EnvironmentHealthCard(analysis.healthScore, analysis.summary)
+            else Text("No current environment score. A fresh scan and a baseline are required.", color = TextSecondary)
+        }
 
         // Evil twin warnings with side-by-side comparison
         val evilTwinThreats = uiState.threats.filter { it.threatType == WifiThreatType.EVIL_TWIN }
@@ -234,7 +238,7 @@ fun WifiScreen(
                 val isTrusted = viewModel.isNetworkTrusted(ap.bssid)
                 AccessPointCard(
                     ap = ap,
-                    threatLevel = if (isTrusted) ApThreatLevel.SAFE else viewModel.threatLevelForAp(ap),
+                    threatLevel = viewModel.threatLevelForAp(ap),
                     isTrusted = isTrusted,
                     onToggleTrust = {
                         if (isTrusted) viewModel.untrustNetwork(ap.bssid)
@@ -255,13 +259,14 @@ private fun ConnectionStatusCard(state: WifiUiState) {
     val statusColor = when {
         state.threats.any { it.confidence == Confidence.HIGH } -> StatusThreat
         state.threats.isNotEmpty() -> StatusSuspicious
+        !state.isScanning -> TextSecondary
         else -> StatusClear
     }
     val statusText = when {
-        !state.isScanning -> "Not Scanning"
+        !state.isScanning -> "No current scan. Listed results may be stale."
         state.threats.any { it.confidence == Confidence.HIGH } -> "Threats Detected"
         state.threats.isNotEmpty() -> "Suspicious Activity"
-        else -> "Secure"
+        else -> "No findings in this scan"
     }
 
     Card(
@@ -452,7 +457,7 @@ private fun EvilTwinCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        "\"$ssid\" is trusted — tap to remove",
+                        "\"$ssid\" is trusted - tap to remove",
                         style = MaterialTheme.typography.labelMedium,
                         color = AccentCyan
                     )
@@ -527,6 +532,7 @@ private fun ProbePrivacyCard(status: com.bp22intel.edgesentinel.detection.wifi.P
     val riskColor = when (status.probeLeakRisk) {
         ProbeLeakRisk.HIGH -> StatusThreat
         ProbeLeakRisk.MEDIUM -> StatusSuspicious
+        ProbeLeakRisk.UNAVAILABLE -> MaterialTheme.colorScheme.onSurface
         ProbeLeakRisk.LOW -> StatusClear
     }
 
@@ -561,12 +567,12 @@ private fun ProbePrivacyCard(status: com.bp22intel.edgesentinel.detection.wifi.P
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
-            ProbeDetailRow(
+            if (status.probeLeakRisk != ProbeLeakRisk.UNAVAILABLE) ProbeDetailRow(
                 "MAC Randomization",
                 if (status.macRandomizationEnabled) "Enabled" else "Disabled",
                 if (status.macRandomizationEnabled) StatusClear else StatusThreat
             )
-            ProbeDetailRow(
+            if (status.probeLeakRisk != ProbeLeakRisk.UNAVAILABLE) ProbeDetailRow(
                 "Saved Networks",
                 "${status.savedNetworkCount}",
                 if (status.savedNetworkCount > 15) StatusSuspicious else MaterialTheme.colorScheme.onSurface

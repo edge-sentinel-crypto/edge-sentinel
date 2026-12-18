@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -19,7 +19,6 @@ import com.bp22intel.edgesentinel.data.local.dao.BaselineDao
 import com.bp22intel.edgesentinel.data.local.dao.BleDeviceDao
 import com.bp22intel.edgesentinel.data.local.dao.CellDao
 import com.bp22intel.edgesentinel.data.local.dao.EstimatedTowerPositionDao
-import com.bp22intel.edgesentinel.data.local.dao.KnownTowerDao
 import com.bp22intel.edgesentinel.data.local.dao.TrustedNetworkDao
 import com.bp22intel.edgesentinel.data.local.dao.ScanDao
 import com.bp22intel.edgesentinel.data.local.entity.AlertEntity
@@ -28,7 +27,6 @@ import com.bp22intel.edgesentinel.data.local.entity.BaselineEntity
 import com.bp22intel.edgesentinel.data.local.entity.BleDeviceEntity
 import com.bp22intel.edgesentinel.data.local.entity.CellTowerEntity
 import com.bp22intel.edgesentinel.data.local.entity.EstimatedTowerPositionEntity
-import com.bp22intel.edgesentinel.data.local.entity.KnownTowerEntity
 import com.bp22intel.edgesentinel.data.local.entity.ScanEntity
 import com.bp22intel.edgesentinel.data.local.entity.TrustedNetworkEntity
 
@@ -40,12 +38,11 @@ import com.bp22intel.edgesentinel.data.local.entity.TrustedNetworkEntity
         ScanEntity::class,
         BleDeviceEntity::class,
         BaselineEntity::class,
-        KnownTowerEntity::class,
         TrustedNetworkEntity::class,
         EstimatedTowerPositionEntity::class,
         com.bp22intel.edgesentinel.data.local.entity.BssidSightingEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = true
 )
 @TypeConverters(Converters::class)
@@ -55,7 +52,6 @@ abstract class EdgeSentinelDatabase : RoomDatabase() {
     abstract fun scanDao(): ScanDao
     abstract fun bleDeviceDao(): BleDeviceDao
     abstract fun baselineDao(): BaselineDao
-    abstract fun knownTowerDao(): KnownTowerDao
     abstract fun trustedNetworkDao(): TrustedNetworkDao
     abstract fun alertFeedbackDao(): AlertFeedbackDao
     abstract fun estimatedTowerPositionDao(): EstimatedTowerPositionDao

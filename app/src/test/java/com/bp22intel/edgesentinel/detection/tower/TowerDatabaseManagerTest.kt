@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -51,6 +51,56 @@ class TowerDatabaseManagerTest {
     }
 
     @Test
+    fun fullWidthReferenceIdsDoNotCollideAcrossRadios() = runBlocking {
+        val rows = """
+            radio,mcc,mnc,lac,cid,lon,lat,range,samples
+            NR,234,10,1,68719476735,-1,51,40,2
+            NR,234,10,1,2147483647,-1,51,40,2
+            5G,234,10,1,123,-1,51,40,2
+            LTE,234,10,1,123,-2,51,40,2
+            UMTS,234,10,1,123,-3,51,40,2
+        """.trimIndent()
+        // Exercise the production CSV parser and activated lookup, not just a Long conversion.
+        assertEquals(5, manager.importFromCsv(rows.byteInputStream()))
+        assertEquals(5, fakeDao.getTowerCount())
+        assertEquals(-3.0, fakeDao.findTower(234, 10, 1, 123, "UMTS")!!.longitude, 0.0)
+        assertNotNull(fakeDao.findTower(234, 10, 1, 68719476735L, "NR"))
+        assertNotNull(fakeDao.findTower(234, 10, 1, 2147483647L, "NR"))
+        assertEquals(-1.0, fakeDao.findTower(234, 10, 1, 123, "NR")!!.longitude, 0.0)
+        assertEquals(-2.0, fakeDao.findTower(234, 10, 1, 123, "LTE")!!.longitude, 0.0)
+    }
+
+    @Test
+    fun invalidSnapshotDoesNotActivateOrReplacePreviousCountry() = runBlocking {
+        val original = "LTE,234,10,1,11,-1,51,40,2"
+        manager.importFromCsv(original.byteInputStream())
+        val previous = manager.generations()
+        val entry = CountryManifestEntry("GB", "UK", listOf(234, 235), "", 2, 0, "", "2026-12-17")
+        val invalid = listOf("$original\n$original", "$original\nNR,235,10,1,68719476736,-1,51,40,2", "$original\nLTE,208,10,1,11,-1,51,40,2")
+        for (rows in invalid) {
+            assertTrue(runCatching { manager.importCountry(rows.byteInputStream(), entry) }.isFailure)
+            assertEquals(previous, manager.generations())
+            assertNotNull(fakeDao.findTower(234, 10, 1, 11, "LTE"))
+            assertEquals(1, fakeDao.towers.size)
+        }
+    }
+
+    @Test
+    fun offlineRollbackRestoresAllMccsAndKeepsVersionFloor() = runBlocking {
+        val first = "LTE,234,10,1,11,-1,51,40,2\nLTE,235,10,1,12,-1,51,40,2"
+        val second = first.replace(",11,", ",21,").replace(",12,", ",22,")
+        val entry = CountryManifestEntry("GB", "UK", listOf(234, 235), "", 2, 0, "", "2026-12-17")
+        manager.importCountry(first.byteInputStream(), entry)
+        manager.importCountry(second.byteInputStream(), entry, 42, mapOf(234 to 1, 235 to 1))
+        assertNull(fakeDao.findTower(234, 10, 1, 11, "LTE"))
+        assertTrue(runCatching { manager.rollbackOffline(setOf(234)) }.isFailure)
+        manager.rollbackOffline(setOf(234, 235))
+        assertNotNull(fakeDao.findTower(234, 10, 1, 11, "LTE"))
+        assertNotNull(fakeDao.findTower(235, 10, 1, 12, "LTE"))
+        assertTrue(runCatching { manager.importCountry(second.byteInputStream(), entry, 42) }.isFailure)
+    }
+
+    @Test
     fun freshInstall_importsAndStoresVersion() = runBlocking {
         // Given: Fresh install with no stored version and 0 towers in database
         val usCsv = buildString {
@@ -75,9 +125,9 @@ class TowerDatabaseManagerTest {
 
         // Then: Towers imported and version stored as BUNDLED_TOWER_DATA_VERSION (3)
         assertEquals(3, fakeDao.getTowerCount())
-        assertNotNull(fakeDao.findTower(310, 260, 1001, 5001))
-        assertNotNull(fakeDao.findTower(311, 480, 1002, 5002))
-        assertNotNull(fakeDao.findTower(302, 720, 2001, 6001))
+        assertNotNull(fakeDao.findTower(310, 260, 1001, 5001, "LTE"))
+        assertNotNull(fakeDao.findTower(311, 480, 1002, 5002, "LTE"))
+        assertNotNull(fakeDao.findTower(302, 720, 2001, 6001, "LTE"))
         assertTrue(prefs.contains(TowerDatabaseManager.KEY_BUNDLED_TOWER_DATA_VERSION))
         assertEquals(
             TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION,
@@ -119,11 +169,11 @@ class TowerDatabaseManagerTest {
 
         // Then: Old US tower was swept after import, new US and CA towers were imported, version updated
         assertEquals(2, fakeDao.getTowerCount())
-        assertNull(fakeDao.findTower(310, 260, 1001, 1111))
-        assertNotNull(fakeDao.findTower(310, 260, 1001, 2222))
-        assertNotNull(fakeDao.findTower(302, 720, 2001, 3333))
+        assertNull(fakeDao.findTower(310, 260, 1001, 1111, "LTE"))
+        assertNotNull(fakeDao.findTower(310, 260, 1001, 2222, "LTE"))
+        assertNotNull(fakeDao.findTower(302, 720, 2001, 3333, "LTE"))
         assertEquals(TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION, manager.getStoredBundledVersion())
-        assertEquals(TowerDatabaseManager.BUNDLED_MCCS, fakeDao.deleteStaleTowersCalledWith)
+        assertEquals(setOf(310, 302), fakeDao.deleteStaleTowersCalledWith?.toSet())
         assertNull(fakeDao.deleteTowersByCountriesCalledWith)
     }
 
@@ -173,13 +223,13 @@ class TowerDatabaseManagerTest {
 
         // Then: Old US (310) and old CA (302) were swept, new US and CA were imported, UK and Germany survived
         assertEquals(4, fakeDao.getTowerCount())
-        assertNull("Old US tower must be removed", fakeDao.findTower(310, 260, 1001, 1111))
-        assertNotNull("New US tower must be present", fakeDao.findTower(310, 410, 1001, 9999))
-        assertNull("Old Canada tower must be replaced", fakeDao.findTower(302, 720, 2001, 3001))
-        assertNotNull("New Canada tower must be present", fakeDao.findTower(302, 720, 2001, 8888))
-        assertNotNull("UK tower must survive", fakeDao.findTower(234, 15, 3001, 4001))
-        assertNotNull("Germany tower must survive", fakeDao.findTower(262, 1, 4001, 5001))
-        assertEquals(TowerDatabaseManager.BUNDLED_MCCS, fakeDao.deleteStaleTowersCalledWith)
+        assertNull("Old US tower must be removed", fakeDao.findTower(310, 260, 1001, 1111, "LTE"))
+        assertNotNull("New US tower must be present", fakeDao.findTower(310, 410, 1001, 9999, "LTE"))
+        assertNull("Old Canada tower must be replaced", fakeDao.findTower(302, 720, 2001, 3001, "LTE"))
+        assertNotNull("New Canada tower must be present", fakeDao.findTower(302, 720, 2001, 8888, "LTE"))
+        assertNotNull("UK tower must survive", fakeDao.findTower(234, 15, 3001, 4001, "LTE"))
+        assertNotNull("Germany tower must survive", fakeDao.findTower(262, 1, 4001, 5001, "LTE"))
+        assertEquals(setOf(310, 302), fakeDao.deleteStaleTowersCalledWith?.toSet())
         assertNull(fakeDao.deleteTowersByCountriesCalledWith)
         assertEquals(TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION, manager.getStoredBundledVersion())
     }
@@ -221,10 +271,10 @@ class TowerDatabaseManagerTest {
 
         // Then: Counts as version 1, refreshes base bundle, preserves foreign tower, and updates version to 3
         assertEquals(3, fakeDao.getTowerCount())
-        assertNull(fakeDao.findTower(310, 260, 1001, 1111))
-        assertNotNull(fakeDao.findTower(310, 260, 1001, 8888))
-        assertNotNull(fakeDao.findTower(302, 720, 2001, 7777))
-        assertNotNull(fakeDao.findTower(262, 1, 2001, 3001))
+        assertNull(fakeDao.findTower(310, 260, 1001, 1111, "LTE"))
+        assertNotNull(fakeDao.findTower(310, 260, 1001, 8888, "LTE"))
+        assertNotNull(fakeDao.findTower(302, 720, 2001, 7777, "LTE"))
+        assertNotNull(fakeDao.findTower(262, 1, 2001, 3001, "LTE"))
         assertEquals(TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION, manager.getStoredBundledVersion())
     }
 
@@ -254,7 +304,7 @@ class TowerDatabaseManagerTest {
 
         // Then: Nothing was changed or deleted
         assertEquals(1, fakeDao.getTowerCount())
-        assertNotNull(fakeDao.findTower(310, 260, 1001, 7777))
+        assertNotNull(fakeDao.findTower(310, 260, 1001, 7777, "LTE"))
         assertNull(fakeDao.deleteTowersByCountriesCalledWith)
         assertEquals(TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION, manager.getStoredBundledVersion())
     }
@@ -297,8 +347,8 @@ class TowerDatabaseManagerTest {
         manager.autoImportBundledData()
 
         assertEquals(TowerDatabaseManager.BUNDLED_TOWER_DATA_VERSION, manager.getStoredBundledVersion())
-        assertNotNull(fakeDao.findTower(310, 260, 1001, 6666))
-        assertNotNull(fakeDao.findTower(302, 720, 2001, 5555))
+        assertNotNull(fakeDao.findTower(310, 260, 1001, 6666, "LTE"))
+        assertNotNull(fakeDao.findTower(302, 720, 2001, 5555, "LTE"))
     }
 
     @Test
@@ -325,13 +375,13 @@ class TowerDatabaseManagerTest {
         manager.deleteCountries(listOf(310, 311, 302))
 
         assertEquals(3, fakeDao.getTowerCount())
-        assertNotNull("US tower must not be removed", fakeDao.findTower(310, 260, 1001, 1111))
-        assertNotNull("Canada tower must not be removed", fakeDao.findTower(302, 720, 2001, 2222))
+        assertNotNull("US tower must not be removed", fakeDao.findTower(310, 260, 1001, 1111, "LTE"))
+        assertNotNull("Canada tower must not be removed", fakeDao.findTower(302, 720, 2001, 2222, "LTE"))
 
         // Deleting non-base country (Germany 262) succeeds
         manager.deleteCountry(262)
         assertEquals(2, fakeDao.getTowerCount())
-        assertNull("Germany tower should be removed", fakeDao.findTower(262, 1, 3001, 3333))
+        assertNull("Germany tower should be removed", fakeDao.findTower(262, 1, 3001, 3333, "LTE"))
     }
 
     @Test
@@ -388,6 +438,7 @@ class TowerDatabaseManagerTest {
             return prefsMap.computeIfAbsent(name) { FakeSharedPreferences() }
         }
 
+        override fun getFilesDir() = java.io.File(requireNotNull(System.getProperty("java.io.tmpdir")))
         override fun getApplicationContext(): Context = this
     }
 
@@ -431,71 +482,5 @@ class TowerDatabaseManagerTest {
         }
     }
 
-    class FakeKnownTowerDao : KnownTowerDao {
-        val towers = mutableListOf<KnownTowerEntity>()
-        var deleteTowersByCountriesCalledWith: List<Int>? = null
-        var deleteStaleTowersCalledWith: List<Int>? = null
-
-        override suspend fun findTower(mcc: Int, mnc: Int, lac: Int, cid: Int): KnownTowerEntity? {
-            return towers.find { it.mcc == mcc && it.mnc == mnc && it.lac == lac && it.cid == cid }
-        }
-
-        override fun observeTower(mcc: Int, mnc: Int, lac: Int, cid: Int): Flow<KnownTowerEntity?> {
-            return flowOf(towers.find { it.mcc == mcc && it.mnc == mnc && it.lac == lac && it.cid == cid })
-        }
-
-        override suspend fun insertTowers(towers: List<KnownTowerEntity>) {
-            for (tower in towers) {
-                this.towers.removeAll {
-                    it.mcc == tower.mcc && it.mnc == tower.mnc && it.lac == tower.lac && it.cid == tower.cid
-                }
-                this.towers.add(tower)
-            }
-        }
-
-        override suspend fun getTowerCount(): Int = towers.size
-
-        override suspend fun getTowerCountByCountry(mcc: Int): Int = towers.count { it.mcc == mcc }
-
-        override suspend fun getTowerCountByCountries(mccs: List<Int>): Int = towers.count { it.mcc in mccs }
-
-        override suspend fun deleteTowersByCountry(mcc: Int) {
-            towers.removeAll { it.mcc == mcc }
-        }
-
-        override suspend fun deleteTowersByCountries(mccs: List<Int>) {
-            deleteTowersByCountriesCalledWith = mccs
-            towers.removeAll { it.mcc in mccs }
-        }
-
-        override suspend fun deleteStaleTowers(mccs: List<Int>, importTimestamp: Long): Int {
-            deleteStaleTowersCalledWith = mccs
-            val before = towers.size
-            towers.removeAll { it.mcc in mccs && it.updated < importTimestamp }
-            return before - towers.size
-        }
-
-        override suspend fun getInstalledCountries(): List<Int> = towers.map { it.mcc }.distinct().sorted()
-
-        override suspend fun getTowerCountsByCountry(): List<com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount> {
-            return towers.groupBy { it.mcc }
-                .entries
-                .sortedBy { it.key }
-                .map { (mcc, list) ->
-                    com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount(mcc = mcc, towerCount = list.size)
-                }
-        }
-
-        override suspend fun findTowersInArea(
-            minLat: Double,
-            maxLat: Double,
-            minLng: Double,
-            maxLng: Double,
-            limit: Int
-        ): List<KnownTowerEntity> {
-            return towers.filter { it.latitude in minLat..maxLat && it.longitude in minLng..maxLng }
-                .sortedByDescending { it.samples }
-                .take(limit)
-        }
-    }
+    class FakeKnownTowerDao : com.bp22intel.edgesentinel.GenerationTowerFake()
 }

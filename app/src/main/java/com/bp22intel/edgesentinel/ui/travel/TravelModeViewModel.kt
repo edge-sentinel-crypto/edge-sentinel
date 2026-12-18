@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -36,6 +36,10 @@ import com.bp22intel.edgesentinel.travel.TravelAdvisor
 import com.bp22intel.edgesentinel.travel.TravelExporter
 import com.bp22intel.edgesentinel.travel.TravelMode
 import com.bp22intel.edgesentinel.travel.TravelModeState
+import com.bp22intel.edgesentinel.travel.ExportResult
+import com.bp22intel.edgesentinel.travel.WipeCacheRegistry
+import com.bp22intel.edgesentinel.travel.PendingPanicWipe
+import com.bp22intel.edgesentinel.data.local.KnownTowerDatabase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -62,7 +66,9 @@ class TravelModeViewModel @Inject constructor(
     private val dataStore: DataStore<Preferences>,
     private val database: EdgeSentinelDatabase,
     private val applicationScope: CoroutineScope,
-    private val processRestarter: ProcessRestarter = DefaultProcessRestarter(context)
+    private val processRestarter: ProcessRestarter = DefaultProcessRestarter(context),
+    private val caches: WipeCacheRegistry,
+    private val towers: KnownTowerDatabase? = null
 ) : ViewModel() {
 
     companion object {
@@ -101,6 +107,10 @@ class TravelModeViewModel @Inject constructor(
                 checklistPrefs.getStringSet(KEY_CHECKED_ITEMS, emptySet())?.toSet() ?: emptySet()
             }
             travelMode.initialize()
+            while (true) {
+                delay(60_000)
+                if (travelMode.state.value.state != com.bp22intel.edgesentinel.travel.TravelState.INACTIVE) travelMode.updateState()
+            }
         }
     }
 
@@ -114,23 +124,14 @@ class TravelModeViewModel @Inject constructor(
         checklistPrefs.edit().putStringSet(KEY_CHECKED_ITEMS, updated).apply()
     }
 
+    fun refresh() { viewModelScope.launch { if (!_isWiping.value) travelMode.updateState() } }
+
     fun activate() {
-        viewModelScope.launch {
-            travelMode.activate()
-            dataStore.edit { prefs ->
-                prefs[KEY_DETECTION_SENSITIVITY] = DetectionSensitivity.HIGH.name
-            }
-        }
+        if (!_isWiping.value) viewModelScope.launch { travelMode.activate() }
     }
 
     fun deactivate() {
-        viewModelScope.launch {
-            travelMode.deactivate()
-            travelMode.confirmExit()
-            dataStore.edit { prefs ->
-                prefs[KEY_DETECTION_SENSITIVITY] = DetectionSensitivity.MEDIUM.name
-            }
-        }
+        if (!_isWiping.value) viewModelScope.launch { travelMode.confirmExit() }
     }
 
     private val _exportError = MutableStateFlow<String?>(null)
@@ -140,6 +141,8 @@ class TravelModeViewModel @Inject constructor(
     fun clearExportError() {
         _exportError.value = null
     }
+
+    val verified = MutableStateFlow<ExportResult.Success?>(null)
 
     fun exportData(passphrase: String) {
         if (_isExporting.value || _isWiping.value) return
@@ -152,25 +155,24 @@ class TravelModeViewModel @Inject constructor(
         _isExporting.value = true
         viewModelScope.launch {
             try {
-                val exporter = TravelExporter(context)
-                val uri = withContext(Dispatchers.IO) { exporter.exportEncrypted(passphrase) }
-
-                if (uri == null) {
-                    _exportError.value = "Export failed: the encrypted file could not be created."
-                } else {
-                    val shareIntent = exporter.createShareIntent(uri, encrypted = true).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    context.startActivity(Intent.createChooser(shareIntent, "Export Travel Report").apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    })
+                val exporter = TravelExporter(context, database)
+                when (val result = exporter.exportEncrypted(passphrase, includeAllHistory = false)) {
+                    is ExportResult.Failure -> _exportError.value = "Export failed: ${result.reason}"
+                    is ExportResult.Success -> verified.value = result
                 }
-            } catch (e: Exception) {
-                _exportError.value = "Export failed: ${e.message ?: e.javaClass.simpleName}"
-            } finally {
-                _isExporting.value = false
-            }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { _exportError.value = "Export failed: ${e.message ?: e.javaClass.simpleName}" }
+            finally { _isExporting.value = false }
         }
+    }
+
+    fun shareVerified() {
+        val result = verified.value ?: return
+        try {
+            val intent = TravelExporter(context, database).createShareIntent(result.uri, encrypted = true)
+            context.startActivity(Intent.createChooser(intent, "Export Travel Report").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            verified.value = null
+        } catch (_: Exception) { _exportError.value = "Could not open the share chooser." }
     }
 
     private val _wipeError = MutableStateFlow<String?>(null)
@@ -182,7 +184,7 @@ class TravelModeViewModel @Inject constructor(
         _wipeError.value = null
         // Defect 3: after a panic wipe the process restarts on its own; the
         // dismiss action only restarts sooner. It never touches the database.
-        if (WipeInProgress.isActive) {
+        if (WipeInProgress.panicActive) {
             WipeInProgress.restoreHandlerBeforeRestart()
             processRestarter.restartProcess()
         }
@@ -193,13 +195,10 @@ class TravelModeViewModel @Inject constructor(
         _isWiping.value = true
         viewModelScope.launch {
             try {
-                val entryTimestamp = travelState.value.entryTimestamp
-                // NF1: DataWipeManager owns travel-data deletion (alerts, scans and
-                // cells since the travel-mode entry time). The ViewModel does not
-                // delete tables itself.
-                val result = withContext(Dispatchers.IO) {
-                    DataWipeManager(context).wipeTravelData(entryTimestamp)
-                }
+                verified.value = null
+                travelMode.confirmExit()
+                val scope = TravelMode.selectedTrip(context)
+                val result = DataWipeManager(context, database, caches).wipeTravelData(scope)
                 if (!result.success) {
                     // NF4: report the failure; keep travel mode so the user can retry.
                     _wipeError.value = "Travel data wipe failed. Some data may remain.\n" +
@@ -211,8 +210,9 @@ class TravelModeViewModel @Inject constructor(
                 withContext(Dispatchers.IO) {
                     checklistPrefs.edit().remove(KEY_CHECKED_ITEMS).apply()
                 }
-                // Deactivate travel mode
-                travelMode.confirmExit()
+                travelMode.forget(requireNotNull(scope))
+            } catch (e: Exception) {
+                _wipeError.value = "Travel data wipe failed: ${e.message}"
             } finally {
                 _isWiping.value = false
             }
@@ -229,8 +229,21 @@ class TravelModeViewModel @Inject constructor(
         _isWiping.value = true
         applicationScope.launch {
             // Defect 1/3: block every repository read/write first, inside the application-scoped job.
-            WipeInProgress.begin()
+            if (!WipeInProgress.claimPanic()) {
+                wipeActive.set(false)
+                _isWiping.value = false
+                _wipeError.value = "A wipe is already running"
+                return@launch
+            }
             try {
+                try { PendingPanicWipe.mark(context) } catch (e: Exception) {
+                    // No teardown has started. Without a durable recovery marker, do not delete.
+                    _wipeError.value = "Could not persist panic recovery state. No data was deleted."
+                    WipeInProgress.abort()
+                    wipeActive.set(false)
+                    _isWiping.value = false
+                    return@launch
+                }
                 // N4: disable monitoring auto-start BEFORE anything else.
                 MonitoringService.markPanicWipeSuppression(context)
                 val preErrors = mutableListOf<String>()
@@ -251,8 +264,8 @@ class TravelModeViewModel @Inject constructor(
                     writersActive = {
                         MonitoringService.isRunning.value || WipeInProgress.activeOperations > 0
                     },
-                    closeDatabase = { database.close() },
-                    wipe = { DataWipeManager(context).panicWipe(dataStores = listOf(dataStore)) },
+                    closeDatabase = { database.close(); towers?.close() },
+                    wipe = { DataWipeManager(context, database, caches).panicWipe(dataStores = listOf(dataStore)) },
                     writerDrainTimeoutMs = STOP_TIMEOUT_MS
                 )
                 val wipe = sequence.run()
@@ -267,32 +280,13 @@ class TravelModeViewModel @Inject constructor(
                         "The app will restart now.\n" + result.errors.joinToString("\n")
                     delay(wipeErrorDisplayMs)
                 }
-                // Round 4: final leftover check right before the restart. If any
-                // writer re-created the DB file, delete it again and record it.
-                val leftover = LeftoverDatabaseCheck.run(
-                    LeftoverDatabaseCheck.DB_FILE_NAMES.map { context.getDatabasePath(it) }
-                )
-                if (leftover.isNotEmpty()) {
-                    try {
-                        android.util.Log.e("PanicWipe", leftover.joinToString("; "))
-                    } catch (_: Throwable) {}
-                    context.getSharedPreferences("panic_wipe_status", Context.MODE_PRIVATE).edit()
-                        .putString("last_leftover_errors", leftover.joinToString("\n")).commit()
-                }
+                // The marker remains until verified cleanup in the next process. Never unlink
+                // leftovers here if drain/close failed or a map writer is still running.
             } finally {
-                withContext(NonCancellable) {
-                    try {
-                        WipeInProgress.restoreHandlerBeforeRestart()
-                        processRestarter.restartProcess()
-                        WipeInProgress.abort()
-                        _isWiping.value = false
-                        wipeActive.set(false)
-                    } catch (t: Throwable) {
-                        WipeInProgress.abort()
-                        _isWiping.value = false
-                        wipeActive.set(false)
-                        throw t
-                    }
+                if (WipeInProgress.panicActive) withContext(NonCancellable) {
+                    WipeInProgress.restoreHandlerBeforeRestart()
+                    processRestarter.restartProcess()
+                    // Even a failed or returning restarter must leave the closed owner gated.
                 }
             }
         }

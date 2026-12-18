@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -15,6 +15,8 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
+import com.bp22intel.edgesentinel.data.local.KnownTowerDatabase
+import com.bp22intel.edgesentinel.data.local.SqlCipherMigrator
 import com.bp22intel.edgesentinel.data.local.EdgeSentinelDatabase
 import com.bp22intel.edgesentinel.data.local.dao.AlertDao
 import com.bp22intel.edgesentinel.data.local.dao.AlertFeedbackDao
@@ -52,7 +54,9 @@ object AppModule {
             context,
             EdgeSentinelDatabase::class.java,
             "edge_sentinel.db"
-        ).addMigrations(*com.bp22intel.edgesentinel.data.local.Migrations.ALL)
+        ).setQueryExecutor(com.bp22intel.edgesentinel.data.WipeInProgress.roomExecutor)
+         .setTransactionExecutor(com.bp22intel.edgesentinel.data.WipeInProgress.roomExecutor)
+         .addMigrations(*com.bp22intel.edgesentinel.data.local.Migrations.ALL)
          // NOTE: fallbackToDestructiveMigration() was intentionally removed.
          // A missing migration must now fail loudly (IllegalStateException) in
          // QA instead of silently wiping all user data on upgrade.
@@ -60,11 +64,25 @@ object AppModule {
          // runs, no DAO (repository or direct) can open or re-create the DB.
          .openHelperFactory(
              com.bp22intel.edgesentinel.data.WipeGuardOpenHelperFactory(
-                 androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory()
+                 SqlCipherMigrator.factory(context)
              )
          )
          .build()
     }
+
+    @Provides
+    @Singleton
+    fun provideWipeCaches(
+        status: com.bp22intel.edgesentinel.service.LiveStatus,
+        mesh: com.bp22intel.edgesentinel.mesh.MeshSessionController,
+        wifi: com.bp22intel.edgesentinel.detection.wifi.WifiThreatDetector,
+        monitor: com.bp22intel.edgesentinel.detection.wifi.WifiMonitor,
+        geo: com.bp22intel.edgesentinel.detection.geo.ThreatGeolocation,
+        positions: com.bp22intel.edgesentinel.detection.geo.TowerPositionTracker,
+        fusion: com.bp22intel.edgesentinel.fusion.SensorFusionEngine,
+        ble: com.bp22intel.edgesentinel.detection.bluetooth.BleAlertManager
+    ) = com.bp22intel.edgesentinel.travel.WipeCacheRegistry(monitor, wifi::resetSightings,
+        positions::reset, geo::reset, fusion::clearAll, ble::reset, mesh::stop, status::reset)
 
     @Provides
     fun provideBssidSightingDao(db: EdgeSentinelDatabase): com.bp22intel.edgesentinel.data.local.dao.BssidSightingDao =
@@ -86,7 +104,17 @@ object AppModule {
     fun provideBleDeviceDao(db: EdgeSentinelDatabase): BleDeviceDao = db.bleDeviceDao()
 
     @Provides
-    fun provideKnownTowerDao(db: EdgeSentinelDatabase): KnownTowerDao = db.knownTowerDao()
+    @Singleton
+    fun provideKnownTowerDatabase(@ApplicationContext context: Context): KnownTowerDatabase =
+        Room.databaseBuilder(context, KnownTowerDatabase::class.java, "edge_sentinel_towers.db")
+            .setQueryExecutor(com.bp22intel.edgesentinel.data.WipeInProgress.roomExecutor)
+            .setTransactionExecutor(com.bp22intel.edgesentinel.data.WipeInProgress.roomExecutor)
+            .openHelperFactory(com.bp22intel.edgesentinel.data.WipeGuardOpenHelperFactory(
+                androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory()))
+            .build()
+
+    @Provides
+    fun provideKnownTowerDao(db: KnownTowerDatabase): KnownTowerDao = db.knownTowerDao()
 
     @Provides
     fun provideAlertFeedbackDao(db: EdgeSentinelDatabase): AlertFeedbackDao = db.alertFeedbackDao()

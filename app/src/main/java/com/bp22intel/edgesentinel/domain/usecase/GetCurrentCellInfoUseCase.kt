@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -26,7 +26,7 @@ class GetCurrentCellInfoUseCase @Inject constructor(
     fun observeAll(): Flow<List<CellTower>> = cellRepository.getAllCells()
 
     /** Returns the cell tower matching the given [cid], or null if not found. */
-    suspend fun getByCid(cid: Int): CellTower? = cellRepository.getCellByCid(cid)
+    suspend fun getByCid(cid: Long): CellTower? = cellRepository.getCellByCid(cid)
 
     /** Returns all known cells in the given LAC/TAC area. */
     suspend fun getKnownCellsForLac(lacTac: Int): List<CellTower> =

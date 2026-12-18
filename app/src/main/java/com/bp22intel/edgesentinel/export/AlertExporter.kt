@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -19,10 +19,6 @@ import com.bp22intel.edgesentinel.domain.model.Alert
 import dagger.hilt.android.qualifiers.ApplicationContext
 import org.json.JSONObject
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -35,13 +31,7 @@ class AlertExporter @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
 
-    private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm z", Locale.US).apply {
-        timeZone = TimeZone.getDefault()
-    }
-
-    private val csvDateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
-        timeZone = TimeZone.getDefault()
-    }
+    private fun utc(time: Long) = java.time.Instant.ofEpochMilli(time).toString()
 
     /**
      * Generate a plain-text threat report suitable for clipboard/messaging.
@@ -53,7 +43,7 @@ class AlertExporter @Inject constructor(
         longitude: Double? = null
     ): String = buildString {
         appendLine("EDGE SENTINEL THREAT REPORT")
-        appendLine("Generated: ${dateFormat.format(Date())}")
+        appendLine("Generated: ${utc(System.currentTimeMillis())}")
         appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
         if (latitude != null && longitude != null) {
             appendLine("Location: $latitude, $longitude")
@@ -66,14 +56,16 @@ class AlertExporter @Inject constructor(
             appendLine()
         }
 
-        appendLine("ACTIVE ALERTS (${alerts.size}):")
+        val acknowledged = alerts.count { it.acknowledged }
+        appendLine("SELECTED ALERTS: ${alerts.size - acknowledged} active, $acknowledged acknowledged")
         alerts.forEachIndexed { index, alert ->
             val details = alert.detailsJson.parseJsonSafe()
-            val cellId = details.optInt("cellId", -1).let { if (it == -1) "N/A" else it.toString() }
+            val cellId = details.optLong("cellId", -1L).let { if (it == -1L) "N/A" else it.toString() }
             val signal = details.optInt("signalStrength", Int.MIN_VALUE).let {
                 if (it == Int.MIN_VALUE) "N/A" else "${it}dBm"
             }
-            appendLine("${index + 1}. [${alert.threatType.name}] ${alert.severity.name} — CID: $cellId, Signal: $signal")
+            appendLine("${index + 1}. [${alert.threatType.name}] ${alert.severity.name} - CID: $cellId, Signal: $signal")
+            appendLine("   ${utc(alert.timestamp)} | ${if (alert.acknowledged) "ACKNOWLEDGED" else "ACTIVE"}")
             appendLine("   ${alert.summary}")
         }
 
@@ -94,8 +86,10 @@ class AlertExporter @Inject constructor(
     /**
      * Generate a CSV export of the alert history.
      */
-    fun generateCsv(alerts: List<Alert>): String = buildString {
-        appendLine("alertId,timestamp,type,severity,confidence,summary,cellId,lac,mcc,mnc,signal")
+    fun generateCsv(alerts: List<Alert>): String = buildString { writeCsv(alerts) }
+
+    private fun Appendable.writeCsv(alerts: List<Alert>) {
+        appendLine("alertId,timestamp,type,severity,confidence,summary,cellId,lac,mcc,mnc,signal,acknowledged")
         alerts.forEach { alert ->
             val details = alert.detailsJson.parseJsonSafe()
             val cellId = details.optString("cellId", "")
@@ -103,10 +97,10 @@ class AlertExporter @Inject constructor(
             val mcc = details.optString("mcc", "")
             val mnc = details.optString("mnc", "")
             val signal = details.optString("signalStrength", "")
-            val timestamp = csvDateFormat.format(Date(alert.timestamp))
+            val timestamp = utc(alert.timestamp)
             val escapedSummary = alert.summary.csvEscape()
 
-            appendLine("${alert.id},$timestamp,${alert.threatType.name},${alert.severity.name},${alert.confidence.name},$escapedSummary,$cellId,$lac,$mcc,$mnc,$signal")
+            appendLine("${alert.id},$timestamp,${alert.threatType.name},${alert.severity.name},${alert.confidence.name},$escapedSummary,${cellId.csvEscape()},${lac.csvEscape()},${mcc.csvEscape()},${mnc.csvEscape()},${signal.csvEscape()},${alert.acknowledged}")
         }
     }
 
@@ -131,28 +125,24 @@ class AlertExporter @Inject constructor(
     /**
      * Share a CSV export via Android ShareSheet using a temporary file.
      */
-    fun shareCsvExport(alerts: List<Alert>): Intent {
-        val csv = generateCsv(alerts)
-        val fileName = "edge_sentinel_alerts_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.csv"
-        val cacheDir = File(context.cacheDir, "exports").apply {
-            mkdirs()
-            // Remove stale plaintext CSV exports before writing a new one
-            listFiles()?.filter { it.isFile && it.name.endsWith(".csv") }?.forEach { it.delete() }
-        }
-        val csvFile = File(cacheDir, fileName).apply { writeText(csv) }
-
-        val uri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            csvFile
-        )
-
-        return Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_SUBJECT, "Edge Sentinel Alert Export")
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    suspend fun shareCsvExport(alerts: List<Alert>): Intent = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        com.bp22intel.edgesentinel.data.WipeInProgress.access {
+            val cacheDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val csvFile = File.createTempFile("edge_sentinel_alerts_", ".csv", cacheDir)
+            try {
+                csvFile.bufferedWriter().use { it.writeCsv(alerts) }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", csvFile)
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/csv"
+                    putExtra(Intent.EXTRA_SUBJECT, "Edge Sentinel Alert Export")
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            } catch (e: Exception) {
+                csvFile.delete()
+                throw e
+            }
         }
     }
 

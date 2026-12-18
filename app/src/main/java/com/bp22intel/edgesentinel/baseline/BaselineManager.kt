@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,6 +10,10 @@
 
 package com.bp22intel.edgesentinel.baseline
 
+import com.bp22intel.edgesentinel.sensor.usableRadio
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
 import com.bp22intel.edgesentinel.data.local.dao.BaselineDao
 import com.bp22intel.edgesentinel.data.local.entity.BaselineEntity
 import com.bp22intel.edgesentinel.domain.model.CellTower
@@ -19,7 +23,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlin.math.acos
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -56,32 +60,55 @@ class BaselineManager @Inject constructor(
      * @return [BaselineAnomalyResult] with score 0.0 (normal) to 1.0 (abnormal),
      *         or a result with [isNewLocation] = true if we're still learning.
      */
+    private val learning = Mutex()
+
     suspend fun processObservation(
         latitude: Double,
         longitude: Double,
         currentTowers: List<CellTower>,
         currentWifiAps: List<ObservedWifiAp>? = null,
-        currentBleCount: Int? = null
-    ): BaselineAnomalyResult {
-        val allBaselines = baselineDao.getAllSync().map { it.toDomain() }
-        val nearest = findNearestCluster(latitude, longitude, allBaselines)
-
-        return if (nearest != null) {
-            // Known location — score then learn
-            val anomalyResult = scorer.score(nearest, currentTowers, currentWifiAps)
+        currentBleCount: Int? = null,
+        allowLearning: Boolean = true
+    ): BaselineAnomalyResult = learning.withLock {
+        val now = System.currentTimeMillis()
+        val towers = currentTowers.filter { it.usableRadio() && now - it.lastSeen in 0..60_000L }
+            .distinctBy { it.identity }
+        if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0 || towers.isEmpty()) {
+            return@withLock BaselineAnomalyResult(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                false, BaselineConfidence.LEARNING, mapOf("status" to "unavailable"))
+        }
+        // Reject distant rows before deserializing any profiles. Retain the strongest
+        // existing cluster on a tie, without summing overlapping training counts.
+        val nearest = baselineDao.getAllSync().asSequence().mapNotNull { row ->
+            val radius = maxOf(row.radius, CLUSTER_RADIUS_METERS)
+            val dy = radius / 110_000.0
+            val dx = abs(longitude - row.longitude)
+            if (abs(latitude - row.latitude) > dy ||
+                minOf(dx, 360.0 - dx) * cos(Math.toRadians((abs(latitude) + dy).coerceAtMost(90.0))) > dy
+            ) return@mapNotNull null
+            val distance = haversineDistance(latitude, longitude, row.latitude, row.longitude)
+            if (distance <= radius) row to distance else null
+        }.minWithOrNull(compareBy<Pair<BaselineEntity, Double>> { it.second }
+            .thenByDescending { it.first.observationCount })?.first?.toDomain()
+        if (nearest != null) {
+            // Known location - score then learn
+            val anomalyResult = scorer.score(nearest, towers, currentWifiAps)
 
             // Update baseline with new observation
-            val updated = learner.learn(nearest, currentTowers, currentWifiAps, currentBleCount)
-            baselineDao.update(updated.toEntity())
-
+            if (allowLearning && towers.maxOf { it.lastSeen } - nearest.updatedAt >= 60_000 && anomalyResult.compositeScore <= 0.3) {
+                val updated = learner.learn(nearest, towers, currentWifiAps, currentBleCount)
+                baselineDao.update(updated.toEntity())
+            }
             anomalyResult
         } else {
-            // New location — create baseline and start learning
+            if (!allowLearning) return@withLock BaselineAnomalyResult(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                true, BaselineConfidence.LEARNING, mapOf("status" to "learning withheld"))
+            // New location - create baseline and start learning
             val newBaseline = learner.createInitial(
                 latitude = latitude,
                 longitude = longitude,
                 radiusMeters = CLUSTER_RADIUS_METERS,
-                currentTowers = currentTowers,
+                currentTowers = towers,
                 currentWifiAps = currentWifiAps,
                 currentBleCount = currentBleCount
             )
@@ -125,29 +152,7 @@ class BaselineManager @Inject constructor(
     /**
      * DBSCAN-like clustering: find the nearest existing baseline within [CLUSTER_RADIUS_METERS].
      */
-    private fun findNearestCluster(
-        lat: Double,
-        lon: Double,
-        baselines: List<LocationBaseline>
-    ): LocationBaseline? {
-        var nearest: LocationBaseline? = null
-        var nearestDist = Double.MAX_VALUE
-
-        for (baseline in baselines) {
-            val dist = haversineDistance(lat, lon, baseline.latitude, baseline.longitude)
-            if (dist <= maxOf(baseline.radiusMeters, CLUSTER_RADIUS_METERS) && dist < nearestDist) {
-                nearest = baseline
-                nearestDist = dist
-            }
-        }
-
-        return nearest
-    }
-
-    /**
-     * Haversine formula for great-circle distance between two GPS coordinates.
-     */
-    private fun haversineDistance(
+    internal fun haversineDistance(
         lat1: Double, lon1: Double,
         lat2: Double, lon2: Double
     ): Double {
@@ -156,10 +161,8 @@ class BaselineManager @Inject constructor(
         val a = sin(dLat / 2) * sin(dLat / 2) +
                 cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
                 sin(dLon / 2) * sin(dLon / 2)
-        val c = 2 * acos(minOf(1.0, kotlin.math.sqrt(a)).let {
-            // Use atan2 for numerical stability
-            kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1.0 - a))
-        })
+        val bounded = a.coerceIn(0.0, 1.0)
+        val c = 2.0 * kotlin.math.atan2(kotlin.math.sqrt(bounded), kotlin.math.sqrt(1.0 - bounded))
         return EARTH_RADIUS_METERS * c
     }
 
@@ -228,7 +231,7 @@ class BaselineManager @Inject constructor(
         return (0 until arr.length()).map { i ->
             val obj = arr.getJSONObject(i)
             ExpectedTower(
-                cid = obj.getInt("cid"),
+                cid = obj.getLong("cid"),
                 lacTac = obj.getInt("lacTac"),
                 mcc = obj.getInt("mcc"),
                 mnc = obj.getInt("mnc"),
@@ -299,7 +302,7 @@ class BaselineManager @Inject constructor(
             (0 until towersArr.length()).map { i ->
                 val t = towersArr.getJSONObject(i)
                 ExpectedTower(
-                    cid = t.getInt("cid"),
+                    cid = t.getLong("cid"),
                     lacTac = t.getInt("lacTac"),
                     mcc = t.getInt("mcc"),
                     mnc = t.getInt("mnc"),

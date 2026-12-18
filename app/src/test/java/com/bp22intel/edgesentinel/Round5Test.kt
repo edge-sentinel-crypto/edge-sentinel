@@ -40,6 +40,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class Round5Test {
 
     private lateinit var tempDir: File
@@ -167,8 +168,12 @@ class Round5Test {
             Class.forName("com.bp22intel.edgesentinel.data.local.EdgeSentinelDatabase_Impl")
         ) as EdgeSentinelDatabase
 
+        val context = createFakeContext()
         return TravelModeViewModel(
-            context = createFakeContext(),
+            context = context,
+            caches = com.bp22intel.edgesentinel.travel.WipeCacheRegistry(
+                com.bp22intel.edgesentinel.detection.wifi.WifiMonitor(context) { 1_000_000L }
+            ),
             dataStore = dataStore,
             database = fakeDb,
             applicationScope = applicationScope,
@@ -194,6 +199,7 @@ class Round5Test {
         // 1. Call viewModel.panicWipe() directly so wipe starts on applicationScope
         viewModel.panicWipe()
         wipeStarted.await()
+        assertTrue(com.bp22intel.edgesentinel.travel.PendingPanicWipe.pending(createFakeContext()))
         assertTrue("Wipe must be actively in progress", WipeInProgress.isActive)
 
         // 2. Cancel ViewModel's scope for UI work
@@ -211,7 +217,7 @@ class Round5Test {
     }
 
     @Test
-    fun ifFakeRestarterThrows_abortRuns_dbGateLifts_andPreviousCrashHandlerRestored() = runBlocking {
+    fun ifFakeRestarterThrows_gateStaysClosed_andPreviousCrashHandlerRestored() = runBlocking {
         val originalHandler = Thread.UncaughtExceptionHandler { _, _ -> }
         Thread.setDefaultUncaughtExceptionHandler(originalHandler)
 
@@ -227,9 +233,8 @@ class Round5Test {
         // Wait for the appScope job to finish (which fails due to restarter throwing)
         appScopeJob.children.forEach { it.join() }
 
-        // After failure, abort() ran:
-        assertFalse("Database gate must be lifted after abort()", WipeInProgress.isActive)
-        assertEquals("Previous crash handler must be restored after abort()",
+        assertTrue("Database gate must stay closed after teardown", WipeInProgress.isActive)
+        assertEquals("Previous crash handler must be restored before restart",
             originalHandler, Thread.getDefaultUncaughtExceptionHandler())
     }
 
@@ -313,8 +318,8 @@ class Round5Test {
         )
         assertTrue(fakeRestarter.restarted)
 
-        // Count fake step invocations: exactly one sequence ran (initial edit + clearDataStores x2 for retry = 3)
-        assertEquals("Fake step should only be invoked for one wipe sequence", 3, invocations.get())
+        // The fake owner closes. One monitoring edit plus two cleanup attempts (no Android Keystore).
+        assertEquals("A single wipe sequence performs one edit plus two cleanup attempts", 3, invocations.get())
         assertEquals("Process restarter should be called exactly once", 1, fakeRestarter.restartCount.get())
     }
 }

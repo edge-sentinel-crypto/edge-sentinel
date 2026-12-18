@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -33,6 +33,7 @@ data class ProbePrivacyStatus(
 )
 
 enum class ProbeLeakRisk(val label: String) {
+    UNAVAILABLE("Unavailable"),
     LOW("Low"),
     MEDIUM("Medium"),
     HIGH("High")
@@ -45,7 +46,7 @@ enum class ProbeLeakRisk(val label: String) {
  * to any nearby listener. This module assesses the risk and recommends
  * mitigations such as MAC randomization and removing unused saved networks.
  *
- * All processing is LOCAL — no data ever leaves the device.
+ * All processing is LOCAL - no data ever leaves the device.
  */
 @Singleton
 class WifiProbeProtector @Inject constructor(
@@ -63,8 +64,10 @@ class WifiProbeProtector @Inject constructor(
      * Assess the current probe request privacy posture.
      */
     fun assessPrivacy(): ProbePrivacyStatus {
+        // Connected MAC settings are not evidence about over-the-air probes.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return unavailable()
         val macRandomization = isMacRandomizationEnabled()
-        val savedNetworks = getSavedNetworkSsids()
+        val savedNetworks = getSavedNetworkSsids().takeIf { it.isNotEmpty() } ?: return unavailable()
         val openNetworks = getOpenSavedNetworks()
         val risk = calculateRisk(macRandomization, savedNetworks.size, openNetworks.size)
         val recommendations = buildRecommendations(macRandomization, savedNetworks.size, openNetworks)
@@ -81,14 +84,17 @@ class WifiProbeProtector @Inject constructor(
     /**
      * Produce a detection result if probe leak risk is elevated.
      */
+    private fun unavailable() = ProbePrivacyStatus(false, 0, emptyList(), ProbeLeakRisk.UNAVAILABLE,
+        listOf("Probe behavior and saved networks are not observable on this device."))
+
     fun detectProbeLeak(): WifiDetectionResult? {
         val status = assessPrivacy()
-        if (status.probeLeakRisk == ProbeLeakRisk.LOW) return null
+        if (status.probeLeakRisk in setOf(ProbeLeakRisk.LOW, ProbeLeakRisk.UNAVAILABLE)) return null
 
         val score = when (status.probeLeakRisk) {
             ProbeLeakRisk.HIGH -> 2.5
             ProbeLeakRisk.MEDIUM -> 1.5
-            ProbeLeakRisk.LOW -> 0.0
+            ProbeLeakRisk.UNAVAILABLE, ProbeLeakRisk.LOW -> 0.0
         }
 
         val indicators = mutableMapOf(
@@ -103,9 +109,9 @@ class WifiProbeProtector @Inject constructor(
             confidence = when (status.probeLeakRisk) {
                 ProbeLeakRisk.HIGH -> Confidence.HIGH
                 ProbeLeakRisk.MEDIUM -> Confidence.MEDIUM
-                ProbeLeakRisk.LOW -> Confidence.LOW
+                ProbeLeakRisk.UNAVAILABLE, ProbeLeakRisk.LOW -> Confidence.LOW
             },
-            summary = "Probe request privacy risk: ${status.probeLeakRisk.label} — " +
+            summary = "Probe request privacy risk: ${status.probeLeakRisk.label} - " +
                 "${status.recommendations.firstOrNull() ?: "Review saved networks"}",
             details = indicators
         )
@@ -195,7 +201,7 @@ class WifiProbeProtector @Inject constructor(
 
         if (savedCount > HIGH_SAVED_NETWORK_THRESHOLD) {
             recs.add(
-                "Remove unused saved networks ($savedCount saved) — each one is leaked in probe requests on older devices"
+                "Remove unused saved networks ($savedCount saved) - each one is leaked in probe requests on older devices"
             )
         }
 

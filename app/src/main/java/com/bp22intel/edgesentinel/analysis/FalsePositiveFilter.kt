@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -26,7 +26,7 @@ import javax.inject.Singleton
  * - [REDUCE]: 2 reports → lower severity by one level.
  * - [ANNOTATE]: 1 report → show but add a "previously reported" note.
  * - [BOOST]: a confirmed threat exists for this tower → never suppress, boost confidence.
- * - [NONE]: no prior feedback — proceed normally.
+ * - [NONE]: no prior feedback - proceed normally.
  */
 enum class SuppressionAction {
     SUPPRESS,
@@ -53,7 +53,7 @@ data class FilterRecommendation(
  * a [FilterRecommendation] for each new alert. Also integrates
  * [LocationProfile] as an additional "normalcy" signal.
  *
- * All processing is fully offline — no network calls.
+ * All processing is fully offline - no network calls.
  */
 @Singleton
 class FalsePositiveFilter @Inject constructor(
@@ -68,15 +68,31 @@ class FalsePositiveFilter @Inject constructor(
      */
     suspend fun evaluate(alert: Alert): FilterRecommendation {
         val details = alert.detailsJson.parseJsonSafe()
-        val cellId = details.optLong("cellId", -1L).takeIf { it > 0 }
+        val identity = com.bp22intel.edgesentinel.domain.model.TowerIdentity.from(details)
+            ?.takeIf { it.key == alert.targetKey }
+        val cellKey = identity?.key
         val bssid = details.optString("bssid", "").takeIf { it.isNotEmpty() }
         val threatType = alert.threatType.name
         val notes = mutableListOf<String>()
 
         // ── 0. Check for KNOWN_DEVICE (booster/femtocell/known network the user trusts) ──
-        val ssid = details.optString("ssid", "").takeIf { it.isNotEmpty() }
+        val ssid = details.optString("ssid", "").takeIf { it.isNotEmpty() && alert.targetKey == "ssid:$it" && bssid == null }
+        val confirmedCount = when {
+            cellKey != null -> feedbackDao.getConfirmedThreatCount(threatType, cellKey)
+            ssid != null -> feedbackDao.getConfirmedThreatCountForSsid(threatType, ssid)
+                .takeIf { it > 0 }
+                ?: (bssid?.let { feedbackDao.getConfirmedThreatCountForBssid(threatType, it) } ?: 0)
+            bssid != null -> feedbackDao.getConfirmedThreatCountForBssid(threatType, bssid)
+            else -> 0
+        }
+        if (confirmedCount > 0) {
+            notes.add("You confirmed this threat type here previously - staying alert.")
+            return FilterRecommendation(action = SuppressionAction.BOOST, learningNotes = notes)
+        }
+
+        // ── 2. Count false-positive feedback ──────────────────────────────
         val knownDeviceCount = when {
-            cellId != null -> feedbackDao.getKnownDeviceCount(cellId)
+            cellKey != null -> feedbackDao.getKnownDeviceCount(cellKey)
             // Check SSID-level trust first (mesh networks), then BSSID
             ssid != null -> feedbackDao.getKnownDeviceCountForSsid(ssid)
                 .takeIf { it > 0 }
@@ -86,27 +102,13 @@ class FalsePositiveFilter @Inject constructor(
         }
         if (knownDeviceCount > 0) {
             val label = if (ssid != null) "network \"$ssid\"" else "tower"
-            notes.add("This $label is marked as known/trusted — suppressing alert.")
+            notes.add("This $label is marked as known/trusted - suppressing alert.")
             return FilterRecommendation(action = SuppressionAction.SUPPRESS, learningNotes = notes)
         }
 
-        // ── 1. Check for confirmed threats — always wins ──────────────────
-        val confirmedCount = when {
-            cellId != null -> feedbackDao.getConfirmedThreatCount(threatType, cellId)
-            ssid != null -> feedbackDao.getConfirmedThreatCountForSsid(threatType, ssid)
-                .takeIf { it > 0 }
-                ?: (bssid?.let { feedbackDao.getConfirmedThreatCountForBssid(threatType, it) } ?: 0)
-            bssid != null -> feedbackDao.getConfirmedThreatCountForBssid(threatType, bssid)
-            else -> 0
-        }
-        if (confirmedCount > 0) {
-            notes.add("You confirmed this threat type here previously — staying alert.")
-            return FilterRecommendation(action = SuppressionAction.BOOST, learningNotes = notes)
-        }
-
-        // ── 2. Count false-positive feedback ──────────────────────────────
+        // ── 1. Check for confirmed threats - always wins ──────────────────
         val fpCount = when {
-            cellId != null -> feedbackDao.getFalsePositiveCount(threatType, cellId)
+            cellKey != null -> feedbackDao.getFalsePositiveCount(threatType, cellKey)
             ssid != null -> feedbackDao.getFalsePositiveCountForSsid(threatType, ssid)
                 .takeIf { it > 0 }
                 ?: (bssid?.let { feedbackDao.getFalsePositiveCountForBssid(threatType, it) } ?: 0)
@@ -115,8 +117,8 @@ class FalsePositiveFilter @Inject constructor(
         }
 
         // Gather the most recent FP for the "learning status" note.
-        if (fpCount > 0 && cellId != null) {
-            val latestFp = feedbackDao.getLatestFalsePositive(threatType, cellId)
+        if (fpCount > 0 && cellKey != null) {
+            val latestFp = feedbackDao.getLatestFalsePositive(threatType, cellKey)
             if (latestFp != null) {
                 val dateStr = SimpleDateFormat("MMM d", Locale.getDefault())
                     .format(Date(latestFp.timestamp))
@@ -124,11 +126,11 @@ class FalsePositiveFilter @Inject constructor(
             }
         }
 
-        // ── 3. Location profile — is this tower "normal" here? ────────────
-        val lat = details.optDouble("latitude", Double.NaN)
-        val lon = details.optDouble("longitude", Double.NaN)
-        if (cellId != null && !lat.isNaN() && !lon.isNaN()) {
-            val observation = locationProfile.getTowerObservationCount(cellId, lat, lon)
+        // ── 3. Location profile - is this tower "normal" here? ────────────
+        val lat = details.optDouble("receiverLatitude", Double.NaN)
+        val lon = details.optDouble("receiverLongitude", Double.NaN)
+        if (cellKey != null && !lat.isNaN() && !lon.isNaN()) {
+            val observation = locationProfile.getTowerObservationCount(identity, lat, lon)
             if (observation != null && observation.count >= 5) {
                 notes.add("This tower has been seen ${observation.count} times at this location")
                 // Location familiarity acts as a mild FP boost (adds 1 virtual FP report)

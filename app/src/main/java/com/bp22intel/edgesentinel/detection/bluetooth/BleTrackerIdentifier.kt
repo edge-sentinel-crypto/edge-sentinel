@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -99,57 +99,10 @@ class BleTrackerIdentifier @Inject constructor() {
      * - Manufacturer data contains status byte indicating separated state
      */
     private fun identifyAppleTracker(scanRecord: ScanRecord): TrackerIdentification? {
-        val serviceUuids = scanRecord.serviceUuids
-        val appleData = scanRecord.getManufacturerSpecificData(APPLE_MANUFACTURER_ID)
-
-        // Direct AirTag nearby advertisement (0x7DFC service UUID)
-        if (serviceUuids != null && AIRTAG_NEARBY_SERVICE_UUID in serviceUuids) {
-            return TrackerIdentification(
-                protocol = TrackerProtocol.APPLE_AIRTAG,
-                confidence = 0.95f,
-                details = "AirTag nearby advertisement detected (service UUID 0x7DFC)"
-            )
-        }
-
-        // Apple Find My network advertisement (0xFE2C service UUID)
-        if (serviceUuids != null && APPLE_FIND_MY_SERVICE_UUID in serviceUuids) {
-            return TrackerIdentification(
-                protocol = TrackerProtocol.APPLE_FIND_MY,
-                confidence = 0.90f,
-                details = "Apple Find My network device detected (service UUID 0xFE2C)"
-            )
-        }
-
-        // Apple manufacturer data with tracker payload
-        if (appleData != null && appleData.size >= 3) {
-            val type = appleData[0]
-
-            // Type 0x07 indicates a separated Find My accessory (AirTag away from owner)
-            if (type == FIND_MY_SEPARATED_TYPE) {
-                val statusByte = appleData[2]
-                val isSeparated = (statusByte.toInt() and 0x04) != 0
-                return TrackerIdentification(
-                    protocol = TrackerProtocol.APPLE_AIRTAG,
-                    confidence = if (isSeparated) 0.95f else 0.80f,
-                    details = buildString {
-                        append("Apple tracker payload: type=0x%02X".format(type))
-                        append(", status=0x%02X".format(statusByte))
-                        if (isSeparated) append(" (SEPARATED from owner)")
-                    }
-                )
-            }
-
-            // Type 0x12 is a generic Find My device advertisement
-            if (type == 0x12.toByte() && appleData.size >= 25) {
-                return TrackerIdentification(
-                    protocol = TrackerProtocol.APPLE_FIND_MY,
-                    confidence = 0.85f,
-                    details = "Apple Find My network device (type 0x12, ${appleData.size} bytes payload)"
-                )
-            }
-        }
-
-        return null
+        val payload = scanRecord.getManufacturerSpecificData(APPLE_MANUFACTURER_ID) ?: return null
+        // Find My offline finding: type 0x12 and a 25-byte AD field. Not unique to AirTag.
+        if (!isFindMyFrame(payload)) return null
+        return TrackerIdentification(TrackerProtocol.APPLE_FIND_MY, 0.85f, "Apple Find My offline finding advertisement")
     }
 
     /**
@@ -160,28 +113,10 @@ class BleTrackerIdentifier @Inject constructor() {
      * - Specific payload structure in manufacturer data
      */
     private fun identifySamsungSmartTag(scanRecord: ScanRecord): TrackerIdentification? {
-        val samsungData = scanRecord.getManufacturerSpecificData(SAMSUNG_MANUFACTURER_ID)
-            ?: return null
-
-        // Samsung SmartTag advertisements typically have manufacturer data >= 14 bytes
-        if (samsungData.size >= 14) {
-            return TrackerIdentification(
-                protocol = TrackerProtocol.SAMSUNG_SMARTTAG,
-                confidence = 0.90f,
-                details = "Samsung SmartTag detected (manufacturer ID 0x0075, ${samsungData.size} bytes payload)"
-            )
-        }
-
-        // Shorter Samsung advertisements may still be SmartTag
-        if (samsungData.size >= 4) {
-            return TrackerIdentification(
-                protocol = TrackerProtocol.SAMSUNG_SMARTTAG,
-                confidence = 0.60f,
-                details = "Possible Samsung SmartTag (manufacturer ID 0x0075, ${samsungData.size} bytes payload)"
-            )
-        }
-
-        return null
+        val uuid = ParcelUuid.fromString("0000FD5A-0000-1000-8000-00805F9B34FB")
+        val data = scanRecord.getServiceData(uuid) ?: return null
+        if (data.size !in 18..31 || data.all { it == 0.toByte() }) return null
+        return TrackerIdentification(TrackerProtocol.SAMSUNG_SMARTTAG, 0.75f, "SmartThings Find service data")
     }
 
     /**
@@ -192,17 +127,6 @@ class BleTrackerIdentifier @Inject constructor() {
      * - Tile-specific service UUIDs
      */
     private fun identifyTile(scanRecord: ScanRecord): TrackerIdentification? {
-        val tileData = scanRecord.getManufacturerSpecificData(TILE_MANUFACTURER_ID)
-
-        if (tileData != null) {
-            return TrackerIdentification(
-                protocol = TrackerProtocol.TILE,
-                confidence = 0.85f,
-                details = "Tile tracker detected (manufacturer ID 0x0059, ${tileData.size} bytes payload)"
-            )
-        }
-
-        // Some Tile devices use service UUID instead of manufacturer data
         val serviceUuids = scanRecord.serviceUuids
         if (serviceUuids != null) {
             val tileServiceUuid = ParcelUuid.fromString("0000FEED-0000-1000-8000-00805F9B34FB")
@@ -242,3 +166,7 @@ class BleTrackerIdentifier @Inject constructor() {
         return null
     }
 }
+
+/** Validate both the AD type and encoded length. A generic Apple vendor ID is insufficient. */
+internal fun isFindMyFrame(payload: ByteArray): Boolean = payload.size == 27 &&
+    payload[0] == 0x12.toByte() && payload[1] == 0x19.toByte() && (3..24).any { payload[it] != 0.toByte() }

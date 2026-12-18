@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,9 +10,13 @@
 
 package com.bp22intel.edgesentinel.detection.tower
 
+import com.bp22intel.edgesentinel.data.WipeInProgress
+import com.bp22intel.edgesentinel.data.local.entity.TowerGenerationEntity
+import com.bp22intel.edgesentinel.data.local.entity.TowerSequence
+import com.bp22intel.edgesentinel.domain.model.normalizeRadio
+import kotlinx.coroutines.ensureActive
 import android.content.Context
 import android.content.SharedPreferences
-import android.os.StatFs
 import com.bp22intel.edgesentinel.data.local.dao.KnownTowerDao
 import com.bp22intel.edgesentinel.data.local.entity.KnownTowerEntity
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -50,7 +54,7 @@ class TowerDatabaseManager @Inject constructor(
         this.ioDispatcher = ioDispatcher
     }
     companion object {
-        const val BUNDLED_TOWER_DATA_VERSION = 3
+        const val BUNDLED_TOWER_DATA_VERSION = 4
         const val KEY_BUNDLED_TOWER_DATA_VERSION = "bundled_tower_data_version"
         const val PREFS_NAME = "tower_database_prefs"
         const val BUNDLED_DATA_DATE = "2026-10-17"
@@ -68,6 +72,9 @@ class TowerDatabaseManager @Inject constructor(
         /**
          * All MCCs owned by the bundled base data.
          */
+        // The packaged US asset has no MCC 316 rows. Never sweep an absent MCC.
+        val BUNDLE_COUNTS = mapOf(310 to 2156924, 311 to 584829, 312 to 197, 313 to 5375,
+            314 to 258, 315 to 3, 302 to 60138)
         val BUNDLED_MCCS = US_MCCS + CA_MCCS
 
         fun isBaseMcc(mcc: Int): Boolean = mcc in BUNDLED_MCCS
@@ -156,181 +163,173 @@ class TowerDatabaseManager @Inject constructor(
         if (requiredBytes <= 0L) return true
         return try {
             val dir = targetDir ?: context.filesDir
-            if (dir == null || !dir.exists()) return true
-            val stat = StatFs(dir.absolutePath)
-            stat.availableBytes >= requiredBytes
-        } catch (_: Throwable) {
-            // StatFs or filesDir may be unavailable in pure JVM unit tests
-            true
+            if (dir == null || !dir.exists()) return false
+            // Do not count reclaimable cache: the in-progress gzip may itself be cached.
+            @android.annotation.SuppressLint("UsableSpace")
+            val free = dir.usableSpace
+            free >= requiredBytes
+        } catch (_: Exception) {
+            false
         }
     }
 
-    /**
-     * Import towers from a CSV (or gzip-compressed CSV) stream.
-     *
-     * Supports two formats:
-     * - Full OpenCelliD (14 cols): radio,mcc,mnc,lac,cid,unit,lon,lat,range,samples,...
-     * - Slim bundled (9 cols):     radio,mcc,mnc,lac,cid,lon,lat,range,samples
-     *
-     * Automatically detects gzip streams via magic bytes (0x1F 0x8B), detects
-     * CSV layout via header row / column count / coordinate bounds, stamps
-     * every row with [importTimestamp], and returns the number of rows imported.
-     */
-    suspend fun importFromCsv(
-        inputStream: InputStream,
-        filterMcc: Int? = null,
-        importTimestamp: Long = System.currentTimeMillis()
-    ): Int {
-        return dbMutex.withLock {
-            importFromCsvInternal(inputStream, filterMcc, importTimestamp)
+    suspend fun generations() = knownTowerDao.generations().associateBy { it.mcc }
+
+    suspend fun importFromCsv(inputStream: InputStream, filterMcc: Int? = null,
+        importTimestamp: Long = System.currentTimeMillis()): Int =
+        publish(filterMcc?.let { setOf(it) }, "manual", null, timestamp = importTimestamp) {
+            consume(inputStream, filterMcc?.let { setOf(it) })
         }
+
+    suspend fun importCountry(stream: InputStream, entry: CountryManifestEntry, packVersion: Long = 0,
+        expectedCounts: Map<Int, Int>? = null): Int {
+        val allowed = entry.mccs.toSet()
+        require(allowed.isNotEmpty() && allowed.none(::isBaseMcc) && allowed.size == entry.mccs.size)
+        return publish(allowed, if (packVersion > 0) "offline" else "mirror", entry.dataDate,
+            entry.rows, entry.sha256, packVersion, expectedCounts) { consume(stream, allowed) }
     }
 
-    private suspend fun importFromCsvInternal(
-        inputStream: InputStream,
-        filterMcc: Int? = null,
-        importTimestamp: Long = System.currentTimeMillis()
-    ): Int = withContext(ioDispatcher) {
-        val label = filterMcc?.let { MCC_COUNTRIES[it] ?: "MCC $it" } ?: "Towers"
-        _importProgress.value = ImportProgress(
-            mcc = filterMcc ?: 0,
-            countryName = label,
-            totalRows = 0,
-            importedRows = 0,
-            status = ImportStatus.PARSING
-        )
-
-        val batch = mutableListOf<KnownTowerEntity>()
-        var importedCount = 0
-        var isSlimFormat: Boolean? = null
-
-        try {
-            val buffered = BufferedInputStream(inputStream, 8192)
-            buffered.mark(4)
-            val b1 = buffered.read()
-            val b2 = buffered.read()
-            buffered.reset()
-            val isGzip = (b1 == 0x1f && b2 == 0x8b)
-
-            val dataStream: InputStream = if (isGzip) {
-                GZIPInputStream(buffered)
-            } else {
-                buffered
+    suspend fun importDirect(entry: CountryManifestEntry, download: suspend (Int) -> DownloadResult): Int {
+        val allowed = entry.mccs.toSet()
+        require(allowed.isNotEmpty() && allowed.none(::isBaseMcc))
+        return publish(allowed, "direct", java.time.LocalDate.now().toString()) {
+            for (mcc in allowed) {
+                when (val result = download(mcc)) {
+                    is DownloadResult.Success -> result.stream.use { consume(it, setOf(mcc)) }
+                    is DownloadResult.Failure -> throw IOException("Partial install: MCC $mcc: ${result.message}")
+                }
             }
+        }
+    }
 
-            dataStream.use { effectiveStream ->
-                BufferedReader(InputStreamReader(effectiveStream, Charsets.UTF_8)).use { reader ->
-                    var firstLine = true
+    private inner class Stage(val id: Long, val timestamp: Long) {
+        val accepted = mutableMapOf<Int, Int>()
+        val rejected = mutableMapOf<Int, Int>()
+        var total = 0
+        suspend fun consume(stream: InputStream, allowed: Set<Int>?) {
+            val batch = ArrayList<KnownTowerEntity>(5000)
+            suspend fun flush() {
+                if (batch.isEmpty()) return
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                knownTowerDao.insertTowers(batch.toList())
+                batch.clear()
+                _importProgress.value = _importProgress.value?.copy(importedRows = total, status = ImportStatus.IMPORTING)
+            }
+            stream.buffered().use { buffered ->
+                buffered.mark(2)
+                val gzip = buffered.read() == 0x1f && buffered.read() == 0x8b
+                buffered.reset()
+                val data = if (gzip) GZIPInputStream(buffered) else buffered
+                BoundedTowerStream(data).bufferedReader().use { reader ->
+                    var first = true
+                    var slim: Boolean? = null
                     var separator = ','
-
                     while (true) {
                         val line = reader.readLine() ?: break
                         if (line.isBlank()) continue
-
-                        if (firstLine) {
-                            firstLine = false
-                            separator = if (line.count { it == '\t' } > line.count { it == ',' }) '\t' else ','
-                            val headerParts = line.split(separator)
-                            val firstField = headerParts[0].trim().trim('"').lowercase()
-                            if (firstField == "radio") {
-                                val col5Header = headerParts.getOrNull(5)?.trim()?.trim('"')?.lowercase()
-                                isSlimFormat = when (col5Header) {
-                                    "lon", "longitude" -> true
-                                    "unit" -> false
-                                    else -> headerParts.size <= 9
-                                }
+                        if (first) {
+                            first = false
+                            if (line.count { it == '\t' } > line.count { it == ',' }) separator = '\t'
+                            val header = line.split(separator)
+                            if (header.first().trim().trim('"').equals("radio", true)) {
+                                slim = header.getOrNull(5)?.trim()?.trim('"')?.lowercase() in listOf("lon", "longitude")
                                 continue
                             }
                         }
-
-                        val entity: KnownTowerEntity? = try {
-                            parseCsvLine(
-                                line = line,
-                                separator = separator,
-                                isSlimHint = isSlimFormat,
-                                filterMcc = filterMcc,
-                                importTimestamp = importTimestamp,
-                                onFormatDetected = { detected -> isSlimFormat = detected }
-                            )
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: NumberFormatException) {
-                            null
-                        } catch (_: IndexOutOfBoundsException) {
-                            null
+                        val tower = parseCsvLine(line, separator, slim, timestamp) { slim = it }
+                        if (tower == null || (allowed != null && tower.mcc !in allowed)) {
+                            val mcc = tower?.mcc ?: line.split(separator).getOrNull(1)?.toIntOrNull() ?: -1
+                            val bucket = mcc.takeIf { it in 1..999 } ?: -1
+                            rejected[bucket] = (rejected[bucket] ?: 0) + 1
+                            continue
                         }
-
-                        if (entity != null) {
-                            batch.add(entity)
-                        }
-
-                        // Flush OUTSIDE the per-line CSV parse try/catch so SQLite or
-                        // CancellationException errors propagate immediately without OOM.
-                        if (batch.size >= 5000) {
-                            _importProgress.value = _importProgress.value?.copy(
-                                status = ImportStatus.IMPORTING
-                            )
-                            knownTowerDao.insertTowers(batch.toList())
-                            importedCount += batch.size
-                            batch.clear()
-                            _importProgress.value = _importProgress.value?.copy(
-                                importedRows = importedCount
-                            )
-                        }
+                        accepted[tower.mcc] = (accepted[tower.mcc] ?: 0) + 1
+                        batch.add(tower.copy(generationId = id))
+                        total++
+                        if (batch.size == 5000) flush()
                     }
                 }
             }
-
-            if (batch.isNotEmpty()) {
-                _importProgress.value = _importProgress.value?.copy(
-                    status = ImportStatus.IMPORTING
-                )
-                knownTowerDao.insertTowers(batch.toList())
-                importedCount += batch.size
-                batch.clear()
-            }
-
-            if (importedCount == 0) {
-                _importProgress.value = _importProgress.value?.copy(
-                    importedRows = 0,
-                    status = ImportStatus.ERROR
-                )
-                throw IOException("No valid tower records found in CSV")
-            }
-
-            _importProgress.value = _importProgress.value?.copy(
-                importedRows = importedCount,
-                status = ImportStatus.COMPLETE
-            )
-            importedCount
-        } catch (e: CancellationException) {
-            _importProgress.value = null
-            throw e
-        } catch (e: Exception) {
-            _importProgress.value = _importProgress.value?.copy(
-                importedRows = importedCount,
-                status = ImportStatus.ERROR
-            )
-            throw e
+            flush()
         }
+    }
+
+    private suspend fun publish(expected: Set<Int>?, source: String, date: String?, rows: Int? = null,
+        digest: String? = null, version: Long = 0, counts: Map<Int, Int>? = null,
+        timestamp: Long = System.currentTimeMillis(), load: suspend Stage.() -> Unit): Int =
+        withContext(ioDispatcher) { dbMutex.withLock { publishLocked(expected, source, date, rows, digest, version, counts, timestamp, load) } }
+
+    private suspend fun publishLocked(expected: Set<Int>?, source: String, date: String?, rows: Int? = null,
+        digest: String? = null, version: Long = 0, counts: Map<Int, Int>? = null,
+        timestamp: Long = System.currentTimeMillis(), load: suspend Stage.() -> Unit): Int = WipeInProgress.access {
+        val old = generations()
+        if (version > 0) require(expected!!.all { version > (old[it]?.packVersion ?: 0) }) { "Pack version rollback" }
+        val stage = Stage(knownTowerDao.allocate(TowerSequence()), timestamp)
+        _importProgress.value = ImportProgress(0, source, rows ?: 0, 0, ImportStatus.PARSING)
+        // A crash or failed direct refresh must not turn an old date into a complete update.
+        if (expected != null && source == "direct") knownTowerDao.markPartial(expected.toList())
+        try {
+            stage.load()
+            require(stage.total > 0 && stage.rejected.isEmpty()) { "Invalid or unexpected tower rows by MCC: ${stage.rejected}" }
+            require(expected == null || stage.accepted.keys == expected) { "Incomplete MCC coverage" }
+            require(rows == null || rows == stage.total) { "Tower row count mismatch" }
+            require(counts == null || counts == stage.accepted) { "MCC row count mismatch" }
+            val unique = knownTowerDao.stagedCounts(stage.id).associate { it.mcc to it.towerCount }
+            require(unique.keys == stage.accepted.keys && unique.all { (mcc, n) -> n in 1..stage.accepted.getValue(mcc) })
+            if (!hasEnoughStorage(16L * 1024 * 1024)) throw IOException("Insufficient storage to activate towers")
+            val metadata = unique.map { (mcc, n) ->
+                val previous = old[mcc]
+                TowerGenerationEntity(mcc, stage.id, stage.accepted.getValue(mcc), stage.rejected[mcc] ?: 0,
+                    n, date, source, digest, maxOf(version, previous?.packVersion ?: 0),
+                    previousId = previous?.generationId?.takeIf { source == "offline" }, previousDate = previous?.dataDate)
+            }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            // Room wraps the list insertion in a single transaction. Never discard after commit.
+            withContext(kotlinx.coroutines.NonCancellable) { knownTowerDao.activate(metadata) }
+        } catch (t: Throwable) {
+            withContext(kotlinx.coroutines.NonCancellable) { runCatching { knownTowerDao.discard(stage.id) } }
+            _importProgress.value = _importProgress.value?.copy(status = ImportStatus.ERROR)
+            throw t
+        }
+        _importProgress.value = _importProgress.value?.copy(status = ImportStatus.COMPLETE)
+        // Cleanup cannot alter the just-published generation, even after a clock rollback.
+        if (source != "offline") runCatching { knownTowerDao.deleteStaleTowers(stage.accepted.keys.toList(), stage.id) }
+        stage.total
+    }
+
+    suspend fun rollbackOffline(mccs: Set<Int>) = dbMutex.withLock {
+        val all = generations().values
+        val current = all.filter { it.mcc in mccs }
+        require(current.isNotEmpty() && current.size == mccs.size && current.map { it.generationId }.distinct().size == 1)
+        require(all.filter { it.generationId == current.first().generationId }.map { it.mcc }.toSet() == mccs)
+        val restored = current.map { row ->
+            val id = requireNotNull(row.previousId)
+            val count = knownTowerDao.stagedCounts(id).single { it.mcc == row.mcc }.towerCount
+            row.copy(generationId = id, accepted = count, uniqueRows = count, source = "rollback", digest = null,
+                dataDate = row.previousDate, previousId = null, previousDate = null)
+        }
+        knownTowerDao.activate(restored)
     }
 
     private fun parseCsvLine(
         line: String,
         separator: Char,
         isSlimHint: Boolean?,
-        filterMcc: Int?,
         importTimestamp: Long,
         onFormatDetected: (Boolean) -> Unit
     ): KnownTowerEntity? {
         val parts = line.split(separator)
         if (parts.size < 9) return null
 
-        val radio = parts[0].trim().trim('"')
+        val radio = normalizeRadio(parts[0].trim().trim('"'))
         val mcc = parts[1].trim().toIntOrNull() ?: return null
         val mnc = parts[2].trim().toIntOrNull() ?: return null
         val lac = parts[3].trim().toIntOrNull() ?: return null
-        val cid = parts[4].trim().toIntOrNull() ?: return null
+        val cid = parts[4].trim().toLongOrNull() ?: return null
+        // The platform reserves Int.MAX_VALUE on live reads, not in reference CSVs.
+        // 25 bundled NR records use this numeric value.
+        if (mcc !in 1..999 || mnc !in 0 until Int.MAX_VALUE || lac !in 0 until Int.MAX_VALUE ||
+            cid !in 0..0xfffffffffL) return null
 
         val isSlim = isSlimHint ?: run {
             val detected = when {
@@ -372,7 +371,6 @@ class TowerDatabaseManager @Inject constructor(
         }
 
         if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
-        if (filterMcc != null && mcc != filterMcc) return null
 
         return KnownTowerEntity(
             mcc = mcc,
@@ -496,7 +494,9 @@ class TowerDatabaseManager @Inject constructor(
                     0
                 }
 
-                if (storedVersion >= BUNDLED_TOWER_DATA_VERSION) {
+                while (knownTowerDao.collectOrphans() > 0) kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (storedVersion >= BUNDLED_TOWER_DATA_VERSION && totalTowers > 0 &&
+                    (assetOpener != null || generations().keys.containsAll(BUNDLE_COUNTS.keys))) {
                     logD(
                         "TowerDB",
                         "Bundled tower database is up to date (version $storedVersion), skipping auto-import"
@@ -504,8 +504,8 @@ class TowerDatabaseManager @Inject constructor(
                     return@withContext
                 }
 
-                // Preflight check: require at least 256 MB free for SQLite + WAL expansion of US+CA bundle
-                if (!hasEnoughStorage(256L * 1024L * 1024L)) {
+                // Preflight check: require at least 512 MiB free for SQLite + WAL expansion of US+CA bundle
+                if (!hasEnoughStorage(512L * 1024L * 1024L)) {
                     throw IOException("Not enough storage space to import built-in tower database")
                 }
 
@@ -514,30 +514,12 @@ class TowerDatabaseManager @Inject constructor(
                         "TowerDB",
                         "Auto-importing bundled tower database (current=$storedVersion, target=$BUNDLED_TOWER_DATA_VERSION)..."
                     )
-                    val importStamp = System.currentTimeMillis()
-
-                    // Mark-and-sweep: import new US and Canada rows first with importStamp so
-                    // live TowerVerifier queries never see an empty database mid-upgrade.
-                    val usImported = openBundledAsset("us_towers.csv.gz").use { usStream ->
-                        BufferedInputStream(usStream).use { buffered ->
-                            GZIPInputStream(buffered).use { usGzipStream ->
-                                importFromCsvInternal(usGzipStream, null, importStamp)
-                            }
-                        }
-                    }
-
-                    val caImported = openBundledAsset("ca_towers.csv.gz").use { caStream ->
-                        BufferedInputStream(caStream).use { buffered ->
-                            GZIPInputStream(buffered).use { caGzipStream ->
-                                importFromCsvInternal(caGzipStream, null, importStamp)
-                            }
-                        }
-                    }
-
-                    // Sweep stale bundle-owned rows (US 310..316 and CA 302) only after both
-                    // imports succeed. Non-base country towers are never touched.
-                    if (usImported + caImported > 0) {
-                        knownTowerDao.deleteStaleTowers(BUNDLED_MCCS, importStamp)
+                    val counts = BUNDLE_COUNTS.takeIf { assetOpener == null }
+                    publishLocked(counts?.keys, "bundled", BUNDLED_DATA_DATE, counts = counts) {
+                        openBundledAsset("us_towers.csv.gz").use { consume(it, US_MCCS.toSet()) }
+                        require(accepted.isNotEmpty())
+                        openBundledAsset("ca_towers.csv.gz").use { consume(it, CA_MCCS.toSet()) }
+                        require(accepted.containsKey(302))
                     }
 
                     // Crash-safe: write the new version and dates only after both imports complete successfully
@@ -559,13 +541,6 @@ class TowerDatabaseManager @Inject constructor(
         }
     }
 
-    suspend fun deleteStaleTowers(mccs: List<Int>, importTimestamp: Long): Int {
-        if (mccs.isEmpty()) return 0
-        return dbMutex.withLock {
-            knownTowerDao.deleteStaleTowers(mccs, importTimestamp)
-        }
-    }
-
     /**
      * Look up a tower and return its trust score.
      * Returns null if tower is not in the database.
@@ -575,8 +550,8 @@ class TowerDatabaseManager @Inject constructor(
      * but should NEVER suppress alerts when behavioral evidence (cipher anomaly,
      * downgrade, signal anomaly) is present. The trust score is a soft signal.
      */
-    suspend fun lookupTrust(mcc: Int, mnc: Int, lac: Int, cid: Int): Float? {
-        val tower = knownTowerDao.findTower(mcc, mnc, lac, cid) ?: return null
+    suspend fun lookupTrust(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String): Float? {
+        val tower = knownTowerDao.findTower(mcc, mnc, lac, cid, radio) ?: return null
         return tower.trustScore
     }
 
@@ -585,14 +560,15 @@ class TowerDatabaseManager @Inject constructor(
      * Returns null if the tower is not found. Use this to obtain geographic
      * coordinates (latitude / longitude) for display on the tower location map.
      */
-    suspend fun lookupTower(mcc: Int, mnc: Int, lac: Int, cid: Int): KnownTowerEntity? {
-        return knownTowerDao.findTower(mcc, mnc, lac, cid)
+    suspend fun lookupTower(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String): KnownTowerEntity? {
+        return knownTowerDao.findTower(mcc, mnc, lac, cid, radio)
     }
 
     suspend fun deleteCountry(mcc: Int) {
         if (isBaseMcc(mcc)) return // Base countries are not removable
         dbMutex.withLock {
             knownTowerDao.deleteTowersByCountry(mcc)
+            while (knownTowerDao.collectOrphans() > 0) kotlinx.coroutines.currentCoroutineContext().ensureActive()
         }
     }
 
@@ -601,7 +577,26 @@ class TowerDatabaseManager @Inject constructor(
         if (nonBase.isNotEmpty()) {
             dbMutex.withLock {
                 knownTowerDao.deleteTowersByCountries(nonBase)
+                while (knownTowerDao.collectOrphans() > 0) kotlinx.coroutines.currentCoroutineContext().ensureActive()
             }
         }
+    }
+}
+
+
+/** Reject long lines before BufferedReader can allocate an unbounded String. */
+private class BoundedTowerStream(input: InputStream) : java.io.FilterInputStream(input) {
+    private var line = 0
+    private var total = 0L
+    override fun read(bytes: ByteArray, off: Int, len: Int): Int {
+        val n = super.read(bytes, off, len)
+        if (n > 0) {
+            total += n
+            require(total <= 1024L * 1024 * 1024) { "Tower data too large" }
+            for (i in off until off + n) {
+                if (bytes[i].toInt() == 10) line = 0 else require(++line <= 4096) { "Tower row too long" }
+            }
+        }
+        return n
     }
 }

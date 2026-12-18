@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  * Proprietary and confidential. See LICENSE.
  */
@@ -12,7 +12,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 /**
  * Explicit Room migrations for the Edge Sentinel database.
  *
- * Every schema step from v1..v11 that involves a structural change has an
+ * Every schema step from v1..v12 that involves a structural change has an
  * explicit migration here. There is intentionally NO destructive fallback in
  * the Room builder: a missing migration must fail loudly in QA rather than
  * silently wiping a user's threat history, learned baselines and tower cache.
@@ -196,6 +196,7 @@ object Migrations {
 
     val MIGRATION_10_11 = object : Migration(10, 11) {
         override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("CREATE INDEX IF NOT EXISTS migration_cell_recency ON cells(mcc,mnc,lac_tac,cid,last_seen,id)")
             // Deduplicate existing cells rows by (mcc, mnc, lac_tac, cid) preserving
             // MIN(first_seen), MAX(last_seen), and SUM(times_seen) before adding the unique index.
             db.execSQL(
@@ -221,10 +222,11 @@ object Migrations {
             db.execSQL(
                 """
                 INSERT INTO `cells_dedup_tmp` (
-                    `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
+                    `id`, `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
                     `latitude`, `longitude`, `first_seen`, `last_seen`, `times_seen`, `earfcn`, `pci`
                 )
                 SELECT
+                    c.`id`,
                     c.`cid`,
                     c.`lac_tac`,
                     c.`mcc`,
@@ -242,29 +244,32 @@ object Migrations {
                 INNER JOIN (
                     SELECT
                         `mcc`, `mnc`, `lac_tac`, `cid`,
-                        MAX(`id`) AS `keep_id`,
                         MIN(`first_seen`) AS `min_first_seen`,
                         MAX(`last_seen`) AS `max_last_seen`,
                         SUM(`times_seen`) AS `total_times_seen`
                     FROM `cells`
                     GROUP BY `mcc`, `mnc`, `lac_tac`, `cid`
-                ) agg ON c.`id` = agg.`keep_id`
+                ) agg ON c.mcc = agg.mcc AND c.mnc = agg.mnc AND c.lac_tac = agg.lac_tac
+                    AND c.cid = agg.cid AND c.last_seen = agg.max_last_seen
+                WHERE c.id = (SELECT MAX(t.id) FROM cells t WHERE t.mcc = c.mcc AND t.mnc = c.mnc
+                    AND t.lac_tac = c.lac_tac AND t.cid = c.cid AND t.last_seen = c.last_seen)
                 """.trimIndent()
             )
             db.execSQL("DELETE FROM `cells`")
             db.execSQL(
                 """
                 INSERT INTO `cells` (
-                    `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
+                    `id`, `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
                     `latitude`, `longitude`, `first_seen`, `last_seen`, `times_seen`, `earfcn`, `pci`
                 )
                 SELECT
-                    `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
+                    `id`, `cid`, `lac_tac`, `mcc`, `mnc`, `signal_strength`, `network_type`,
                     `latitude`, `longitude`, `first_seen`, `last_seen`, `times_seen`, `earfcn`, `pci`
                 FROM `cells_dedup_tmp`
                 """.trimIndent()
             )
             db.execSQL("DROP TABLE `cells_dedup_tmp`")
+            db.execSQL("DROP INDEX migration_cell_recency")
 
             // cells indices
             db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_cells_mcc_mnc_lac_cid` ON `cells` (`mcc`, `mnc`, `lac_tac`, `cid`)")
@@ -313,6 +318,24 @@ object Migrations {
         }
     }
 
+    val MIGRATION_11_12 = object : Migration(11, 12) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            // Replaceable public data is rebuilt in KnownTowerDatabase. SQLite INTEGER already holds Long.
+            db.execSQL("DROP TABLE IF EXISTS known_towers")
+            db.execSQL("DROP INDEX IF EXISTS index_cells_mcc_mnc_lac_cid")
+            db.execSQL("CREATE UNIQUE INDEX index_cells_identity ON cells(mcc,mnc,lac_tac,cid,network_type)")
+            // Old NR values were truncated. Never promote them to trusted full-width identities.
+            db.execSQL("UPDATE cells SET network_type='UNKNOWN' WHERE network_type='NR'")
+            db.execSQL("UPDATE cells SET latitude=NULL, longitude=NULL WHERE network_type='CDMA' AND (abs(latitude)>90 OR abs(longitude)>180)")
+            db.execSQL("ALTER TABLE estimated_tower_positions ADD COLUMN radio TEXT NOT NULL DEFAULT 'UNKNOWN'")
+            db.execSQL("UPDATE alerts SET cell_id=NULL WHERE cell_id=0 OR cell_id NOT IN (SELECT id FROM cells)")
+            for (table in listOf("alerts", "alert_feedback")) {
+                db.execSQL("ALTER TABLE $table ADD COLUMN target_key TEXT")
+                db.execSQL("CREATE INDEX index_${table}_target_key ON $table(target_key)")
+            }
+        }
+    }
+
     /** All migrations, in order, for registration with the Room builder. */
     val ALL: Array<Migration> = arrayOf(
         MIGRATION_1_2,
@@ -324,6 +347,7 @@ object Migrations {
         MIGRATION_7_8,
         MIGRATION_8_9,
         MIGRATION_9_10,
-        MIGRATION_10_11
+        MIGRATION_10_11,
+        MIGRATION_11_12
     )
 }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -298,7 +298,7 @@ class TowerDatabaseViewModelTest {
         assertEquals(262, fakeApi.downloadCalls[0].first)
         assertEquals("test_token", fakeApi.downloadCalls[0].second)
         assertEquals("1 tower imported via fallback", 1, fakeDao.getTowerCount())
-        assertNotNull(fakeDao.findTower(262, 1, 1001, 5001))
+        assertNotNull(fakeDao.findTower(262, 1, 1001, 5001, "LTE"))
         assertEquals("Germany towers installed", vmWithToken.importSuccess.value)
     }
 
@@ -353,7 +353,7 @@ class TowerDatabaseViewModelTest {
             name = "France",
             mccs = listOf(208),
             file = "towers-FR.csv.gz",
-            rows = 300,
+            rows = 1,
             bytes = 30000,
             sha256 = "fr_sha",
             dataDate = "2026-10-17"
@@ -404,7 +404,7 @@ class TowerDatabaseViewModelTest {
         assertTrue("France was requested after Germany failed", requestedCountries.contains("FR"))
 
         // France tower 999 was imported
-        assertNotNull(fakeDao.findTower(208, 1, 1, 999))
+        assertNotNull(fakeDao.findTower(208, 1, 1, 999, "LTE"))
 
         // Summary reported: 1 updated, 1 failed
         val errorMsg = vm.error.value
@@ -466,7 +466,7 @@ class TowerDatabaseViewModelTest {
         assertEquals("Base countries towers must not be deleted", 2, fakeDao.getTowerCount())
     }
 
-    private fun createTower(mcc: Int, mnc: Int, lac: Int, cid: Int): KnownTowerEntity {
+    private fun createTower(mcc: Int, mnc: Int, lac: Int, cid: Long): KnownTowerEntity {
         return KnownTowerEntity(
             mcc = mcc,
             mnc = mnc,
@@ -514,6 +514,7 @@ class TowerDatabaseViewModelTest {
             return prefsMap.computeIfAbsent(name) { FakeSharedPreferences() }
         }
 
+        override fun getFilesDir() = java.io.File(requireNotNull(System.getProperty("java.io.tmpdir")))
         override fun getApplicationContext(): Context = this
 
         override fun getCacheDir(): File {
@@ -561,71 +562,7 @@ class TowerDatabaseViewModelTest {
         }
     }
 
-    class FakeKnownTowerDao : KnownTowerDao {
-        val towers = java.util.concurrent.CopyOnWriteArrayList<KnownTowerEntity>()
-        var insertCalls = 0
-
-        override suspend fun findTower(mcc: Int, mnc: Int, lac: Int, cid: Int): KnownTowerEntity? {
-            return towers.find { it.mcc == mcc && it.mnc == mnc && it.lac == lac && it.cid == cid }
-        }
-
-        override fun observeTower(mcc: Int, mnc: Int, lac: Int, cid: Int): Flow<KnownTowerEntity?> {
-            return flowOf(towers.find { it.mcc == mcc && it.mnc == mnc && it.lac == lac && it.cid == cid })
-        }
-
-        override suspend fun insertTowers(towers: List<KnownTowerEntity>) {
-            insertCalls++
-            for (tower in towers) {
-                this.towers.removeAll {
-                    it.mcc == tower.mcc && it.mnc == tower.mnc && it.lac == tower.lac && it.cid == tower.cid
-                }
-                this.towers.add(tower)
-            }
-        }
-
-        override suspend fun getTowerCount(): Int = towers.size
-
-        override suspend fun getTowerCountByCountry(mcc: Int): Int = towers.count { it.mcc == mcc }
-
-        override suspend fun getTowerCountByCountries(mccs: List<Int>): Int = towers.count { it.mcc in mccs }
-
-        override suspend fun deleteTowersByCountry(mcc: Int) {
-            towers.removeAll { it.mcc == mcc }
-        }
-
-        override suspend fun deleteTowersByCountries(mccs: List<Int>) {
-            towers.removeAll { it.mcc in mccs }
-        }
-
-        override suspend fun deleteStaleTowers(mccs: List<Int>, importTimestamp: Long): Int {
-            val before = towers.size
-            towers.removeAll { it.mcc in mccs && it.updated < importTimestamp }
-            return before - towers.size
-        }
-
-        override suspend fun getInstalledCountries(): List<Int> = towers.map { it.mcc }.distinct().sorted()
-
-        override suspend fun getTowerCountsByCountry(): List<com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount> {
-            return towers.groupBy { it.mcc }
-                .entries
-                .sortedBy { it.key }
-                .map { (mcc, list) ->
-                    com.bp22intel.edgesentinel.data.local.dao.CountryTowerCount(mcc = mcc, towerCount = list.size)
-                }
-        }
-
-        override suspend fun findTowersInArea(
-            minLat: Double,
-            maxLat: Double,
-            minLng: Double,
-            maxLng: Double,
-            limit: Int
-        ): List<KnownTowerEntity> {
-            return towers.filter { it.latitude in minLat..maxLat && it.longitude in minLng..maxLng }
-                .sortedByDescending { it.samples }
-                .take(limit)
-        }
-    }
+    class FakeKnownTowerDao : com.bp22intel.edgesentinel.GenerationTowerFake()
 
     class FakeMirrorClient : MirrorClient {
         var manifest: MirrorManifest? = null

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Threat Detection Engine with Fusion Layer
+ * Edge Sentinel - Threat Detection Engine with Fusion Layer
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  * Proprietary and confidential.
  *
@@ -9,6 +9,12 @@
  */
 
 package com.bp22intel.edgesentinel.detection.engine
+
+import com.bp22intel.edgesentinel.detection.detectors.*
+import com.bp22intel.edgesentinel.sensor.usableRadio
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 
 import com.bp22intel.edgesentinel.baseline.BaselineManager
 import com.bp22intel.edgesentinel.detection.detectors.ThreatDetector
@@ -41,10 +47,10 @@ import javax.inject.Singleton
  * case studies (DC/Oslo government-quarter deployments, EFF Rayhunter
  * validated captures, LEER-3 military EW system observations):
  *
- * 1. **Classic Stingray** — Unknown CID + Strong signal + Network downgrade + Missing neighbors
- * 2. **Silent Interception** — Known CID spoofing + Signal slightly strong + Cipher downgrade
- * 3. **Tracking-Only** — Repeated registration failures + No cipher downgrade
- * 4. **Mobile IMSI Catcher** — Transient tower + Signal movement over time
+ * 1. **Classic Stingray** - Unknown CID + Strong signal + Network downgrade + Missing neighbors
+ * 2. **Silent Interception** - Known CID spoofing + Signal slightly strong + Cipher downgrade
+ * 3. **Tracking-Only** - Repeated registration failures + No cipher downgrade
+ * 4. **Mobile IMSI Catcher** - Transient tower + Signal movement over time
  */
 @Singleton
 class ThreatDetectionEngine @Inject constructor(
@@ -92,6 +98,24 @@ class ThreatDetectionEngine @Inject constructor(
      * returned [ScanOutcome.scoringResult], never the shared [lastScoringResult],
      * because the service and the worker can scan concurrently.
      */
+    private val servingTimeline = ServingTimeline()
+    private val neighborCounts = linkedMapOf<String, ArrayDeque<Pair<Long, Int>>>()
+
+    @Synchronized
+    private fun comparableCount(cells: List<CellTower>, frame: ServingFrame?): Int? {
+        val anchor = frame?.current ?: return null
+        val lat = anchor.latitude ?: return null
+        val lon = anchor.longitude ?: return null
+        val key = "${frame.context.subscriptionId}:${anchor.radio}:${anchor.mcc}:${anchor.mnc}:${(lat*500).toInt()}:${(lon*500).toInt()}"
+        val history = neighborCounts.getOrPut(key) { ArrayDeque() }
+        if (neighborCounts.size > 128) neighborCounts.remove(neighborCounts.keys.first())
+        history.removeAll { anchor.lastSeen - it.first > 600_000 }
+        val typical = if (history.size >= 3) history.map { it.second }.sorted()[history.size / 2] else null
+        history.addLast(anchor.lastSeen to cells.filter { it.radio == anchor.radio && it.mcc == anchor.mcc && it.mnc == anchor.mnc }.distinctBy { it.identity }.size)
+        if (history.size > 12) history.removeFirst()
+        return typical
+    }
+
     suspend fun runScanWithScore(
         cells: List<CellTower>,
         history: List<CellTower>,
@@ -99,13 +123,30 @@ class ThreatDetectionEngine @Inject constructor(
         latitude: Double? = null,
         longitude: Double? = null,
         isMoving: Boolean? = null,
-        speed: Double? = null
-    ): ScanOutcome = coroutineScope {
-        // Run all detectors in parallel
+        speed: Double? = null,
+        servingContext: ServingContext = ServingContext(),
+        receiverAccuracyM: Double? = null
+    ): ScanOutcome = withContext(Dispatchers.Default) {
+        val capturedNow = System.currentTimeMillis()
+        val valid = cells.filter { it.usableRadio() && capturedNow - it.lastSeen in 0..60_000 }
+        val inventory = history.filter { it.usableRadio() }
+        val located = valid.map { it.copy(latitude = latitude, longitude = longitude) }
+        val frame = servingTimeline.observe(located, servingContext)
+        val typical = comparableCount(located, frame)
         val detectorResults = detectors.map { detector ->
             async {
                 try {
-                    detector.analyze(cells, history)
+                    when (detector) {
+                        is NetworkDowngradeDetector -> detector.analyzeTransition(frame)
+                        is TrackingPatternDetector -> detector.analyzeTransition(frame, inventory)
+                        is NrDetector -> detector.analyzeFrame(located, inventory, frame)
+                        is TemporalAnomalyDetector -> detector.analyzeMotion(located, inventory, isMoving, servingContext.subscriptionId)
+                        is BehavioralBaselineDetector -> detector.analyzeForSubscription(located, servingContext.subscriptionId)
+                        is FakeBtsDetector -> detector.analyzeSnapshot(located, inventory, typical)
+                        else -> detector.analyze(located, inventory)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {
                     // Individual detector failure must not crash the scan
                     null
@@ -113,19 +154,17 @@ class ThreatDetectionEngine @Inject constructor(
             }
         }
 
-        // Run baseline comparison concurrently with detectors
-        val baselineResult = if (latitude != null && longitude != null) {
-            async {
-                try {
-                    baselineManager.processObservation(latitude, longitude, cells)
-                } catch (_: Exception) {
-                    null
-                }
+        val results = detectorResults.awaitAll().filterNotNull().toMutableList()
+        // Never teach the local baseline a scan already flagged by a primary detector.
+        val anomaly = if (latitude != null && longitude != null) {
+            try {
+                baselineManager.processObservation(latitude, longitude, valid, allowLearning = results.isEmpty())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
             }
         } else null
-
-        val results = detectorResults.awaitAll().filterNotNull().toMutableList()
-        val anomaly = baselineResult?.await()
 
         // Convert a significant baseline anomaly into a DetectionResult
         if (anomaly != null && !anomaly.isNewLocation && anomaly.compositeScore > 0.3) {
@@ -148,7 +187,7 @@ class ThreatDetectionEngine @Inject constructor(
 
         if (results.isEmpty()) {
             lastScoringResult = null
-            return@coroutineScope ScanOutcome(emptyList(), null)
+            return@withContext ScanOutcome(emptyList(), null)
         }
 
         // ---- Build category indicators from detection results ----
@@ -156,25 +195,15 @@ class ThreatDetectionEngine @Inject constructor(
         val indicators = mutableMapOf<String, Double>()
         val categoryCounts = mutableMapOf<String, Int>()
 
-        for (result in results) {
+        // Multiple interpretations of one callback/transition are not confirmation.
+        for (result in results.sortedByDescending { it.score }.distinctBy { it.details["lineageId"] ?: it.threatType.name }) {
             mapToCategories(result, indicators, categoryCounts)
         }
 
-        // Fold baseline anomaly into signal-anomaly category
-        if (anomaly != null && !anomaly.isNewLocation) {
-            accumulateWeightedMax(
-                indicators,
-                categoryCounts,
-                ThreatScorer.KEY_SIGNAL_ANOMALY,
-                anomaly.compositeScore
-            )
-        }
-
-        // ---- Environmental context ----
-        computeEnvironmentalContext(cells, isMoving, speed, indicators, categoryCounts)
+        computeEnvironmentalContext(valid, isMoving, speed, indicators, categoryCounts)
 
         // ---- Fusion: Compound attack pattern detection ----
-        val compoundPatterns = detectCompoundPatterns(results, cells, indicators)
+        val compoundPatterns = detectCompoundPatterns(results)
 
         // Inject compound patterns as synthetic high-priority DetectionResults
         for (pattern in compoundPatterns) {
@@ -186,7 +215,7 @@ class ThreatDetectionEngine @Inject constructor(
                     summary = "${pattern.name}: ${pattern.description}",
                     details = mapOf(
                         "compound_pattern" to pattern.name,
-                        "compound_confidence" to "%.2f".format(pattern.confidence),
+                        "compound_confidence" to "%.2f".format(java.util.Locale.ROOT, pattern.confidence),
                         "matched_indicators" to pattern.matchedIndicators.joinToString(", ")
                     )
                 )
@@ -198,7 +227,12 @@ class ThreatDetectionEngine @Inject constructor(
         lastScoringResult = scoringResult
 
         // Return individual results ordered by severity, with this scan's score
-        ScanOutcome(results.sortedByDescending { it.score }, scoringResult)
+        val withFix = if (latitude != null && longitude != null) results.map { result ->
+            result.copy(details = result.details + mapOf("receiverLatitude" to latitude.toString(),
+                "receiverLongitude" to longitude.toString()) +
+                (receiverAccuracyM?.let { mapOf("receiverAccuracyM" to it.toString()) } ?: emptyMap()))
+        } else results
+        ScanOutcome(withFix.sortedByDescending { it.score }, scoringResult)
     }
 
     // -----------------------------------------------------------------
@@ -310,6 +344,10 @@ class ThreatDetectionEngine @Inject constructor(
             }
 
             ThreatType.REGISTRATION_FAILURE -> {
+                if (result.details["protocolOnly"] == "true") {
+                    accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_PROTOCOL_VIOLATION, result.score / 10.0)
+                    return
+                }
                 // Registration / authentication failures from RegistrationFailureDetector.
                 // Synch failure (authentication rejection) is near-certain fake tower.
                 if (result.details.containsKey("synch_failure") ||
@@ -327,7 +365,7 @@ class ThreatDetectionEngine @Inject constructor(
                 // Temporal anomalies from TemporalAnomalyDetector.
                 if (result.details.containsKey("transient_tower") ||
                     result.details.containsKey("transient_towers")) {
-                    // Tower appeared and disappeared — consistent with portable IMSI catcher
+                    // Tower appeared and disappeared - consistent with portable IMSI catcher
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TOWER_BEHAVIOR, 0.85)
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TEMPORAL_PATTERN, 0.9)
                 }
@@ -344,7 +382,7 @@ class ThreatDetectionEngine @Inject constructor(
             }
 
             ThreatType.KNOWN_TOWER_ANOMALY -> {
-                // Behavioral anomaly on a KNOWN tower — the most sophisticated attack.
+                // Behavioral anomaly on a KNOWN tower - the most sophisticated attack.
                 // Band / frequency change → protocol violation (towers don't change bands)
                 if (result.details.keys.any { it.startsWith("band_change_") }) {
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_PROTOCOL_VIOLATION, 0.9)
@@ -358,12 +396,12 @@ class ThreatDetectionEngine @Inject constructor(
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_SIGNAL_ANOMALY, 0.85)
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TOWER_BEHAVIOR, 0.8)
                 }
-                // Duplicate CID with different PCI — definite clone (very high confidence)
+                // Duplicate CID with different PCI - definite clone (very high confidence)
                 if (result.details.keys.any { it.startsWith("duplicate_cid_pci_") }) {
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TOWER_BEHAVIOR, 0.95)
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_PROTOCOL_VIOLATION, 0.9)
                 }
-                // Duplicate CID (same PCI) — suspicious clone
+                // Duplicate CID (same PCI) - suspicious clone
                 if (result.details.keys.any { it.startsWith("duplicate_cid_") && !it.startsWith("duplicate_cid_pci_") }) {
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TOWER_BEHAVIOR, 0.85)
                 }
@@ -372,7 +410,7 @@ class ThreatDetectionEngine @Inject constructor(
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TOWER_BEHAVIOR, 0.75)
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TEMPORAL_PATTERN, 0.6)
                 }
-                // TAC change — very high confidence (real towers don't change TAC)
+                // TAC change - very high confidence (real towers don't change TAC)
                 if (result.details.keys.any { it.startsWith("tac_change_") }) {
                     accumulateWeightedMax(indicators, counts, ThreatScorer.KEY_TOWER_BEHAVIOR, 0.9)
                 }
@@ -448,17 +486,17 @@ class ThreatDetectionEngine @Inject constructor(
 
         // --- Urban density vs RAT analysis ---
         val visibleCellCount = cells.size
-        val servingCell = cells.firstOrNull() // Typically the strongest / serving cell
+        val servingCell = cells.singleOrNull { it.isRegistered }
         val isServing2G = servingCell?.networkType in setOf(NetworkType.GSM, NetworkType.CDMA)
         val isUrban = visibleCellCount >= 5 // 5+ visible cells suggests dense urban area
 
         if (isServing2G) {
             if (isUrban) {
-                // Urban area with 2G serving — very suspicious. In dense areas carriers
+                // Urban area with 2G serving - very suspicious. In dense areas carriers
                 // maintain strong 4G/5G coverage; 2G serving likely means forced downgrade.
                 envScore = maxOf(envScore, 0.8)
             } else if (visibleCellCount <= 2) {
-                // Rural area with 2G — could be legitimate sparse coverage.
+                // Rural area with 2G - could be legitimate sparse coverage.
                 // Slight negative adjustment: reduce temporal/tower scores if present.
                 envScore = maxOf(envScore, 0.15)
             } else {
@@ -476,8 +514,8 @@ class ThreatDetectionEngine @Inject constructor(
                 // Moving: cell changes and tower behavior shifts are expected.
                 // Reduce temporal pattern and tower behavior indicators.
                 val movingReduction = when {
-                    speed != null && speed > 10.0 -> 0.4  // Driving speed — significant reduction
-                    speed != null && speed > 2.0  -> 0.2  // Walking speed — moderate reduction
+                    speed != null && speed > 10.0 -> 0.4  // Driving speed - significant reduction
+                    speed != null && speed > 2.0  -> 0.2  // Walking speed - moderate reduction
                     else -> 0.15                           // Moving but unknown speed
                 }
                 if (hasTemporalIndicators) {
@@ -485,7 +523,7 @@ class ThreatDetectionEngine @Inject constructor(
                     indicators[ThreatScorer.KEY_TEMPORAL_PATTERN] =
                         (current - movingReduction).coerceAtLeast(0.0)
                 }
-                // Don't boost environmental score for motion — motion is normal
+                // Don't boost environmental score for motion - motion is normal
             } else {
                 // Stationary: cell changes are suspicious.
                 if (hasTemporalIndicators || hasTowerChanges) {
@@ -515,229 +553,38 @@ class ThreatDetectionEngine @Inject constructor(
      * - Tracking-Only: identity harvesting without call interception
      * - Mobile IMSI Catcher: vehicle/drone-mounted transient device
      */
-    private fun detectCompoundPatterns(
-        results: List<DetectionResult>,
-        cells: List<CellTower>,
-        indicators: Map<String, Double>
-    ): List<ThreatScorer.CompoundPattern> {
+    private fun detectCompoundPatterns(results: List<DetectionResult>): List<ThreatScorer.CompoundPattern> {
+        val byType = results.filter { it.score > 0 && it.details["protocolOnly"] != "true" }
+            .groupBy { it.threatType }
+        fun event(type: ThreatType) = byType[type]?.firstOrNull()
+        val cipher = event(ThreatType.CIPHER_ANOMALY)?.takeIf {
+            it.details["cipherConfirmed"] == "true" || it.details.containsKey("cipher_algorithm")
+        }
+        val reg = event(ThreatType.REGISTRATION_FAILURE)?.takeIf { it.details["observedFailure"] == "true" }
+        val fake = event(ThreatType.FAKE_BTS)
+        val downgrade = event(ThreatType.NETWORK_DOWNGRADE)
+        val tracking = event(ThreatType.TRACKING_PATTERN)
+        val temporal = event(ThreatType.TEMPORAL_ANOMALY)?.takeIf { it.details.containsKey("transient_towers") }
+        val signal = event(ThreatType.SIGNAL_ANOMALY) ?: fake?.takeIf { f -> f.details.keys.any { it.startsWith("strong_signal_") } }
         val patterns = mutableListOf<ThreatScorer.CompoundPattern>()
-        val resultsByType = results.groupBy { it.threatType }
-
-        // --- Pattern 1: Classic Stingray ---
-        // Unknown Cell ID + Strong signal + Network downgrade + Missing neighbors
-        // This is the textbook signature from every documented case study.
-        run classicStingray@{
-            val matchedIndicators = mutableListOf<String>()
-            var matchCount = 0
-
-            val fakeBts = resultsByType[ThreatType.FAKE_BTS]?.firstOrNull()
-            if (fakeBts != null) {
-                if (fakeBts.details.keys.any { it.startsWith("unknown_cid") }) {
-                    matchedIndicators.add("unknown_cell_id")
-                    matchCount++
-                }
-                if (fakeBts.details.keys.any { it.startsWith("strong_signal") }) {
-                    matchedIndicators.add("strong_signal")
-                    matchCount++
-                }
-                if (fakeBts.details.containsKey("missing_neighbors")) {
-                    matchedIndicators.add("missing_neighbors")
-                    matchCount++
-                }
-            }
-
-            val downgrade = resultsByType[ThreatType.NETWORK_DOWNGRADE]?.firstOrNull()
-            if (downgrade != null) {
-                matchedIndicators.add("network_downgrade")
-                matchCount++
-            }
-
-            // Need at least 3 of 4 indicators for high confidence, all 4 for near-certainty
-            if (matchCount >= 3) {
-                val confidence = if (matchCount == 4) 0.95 else 0.80
-                patterns.add(
-                    ThreatScorer.CompoundPattern(
-                        name = "Classic Stingray",
-                        confidence = confidence,
-                        description = "Textbook IMSI catcher signature: " +
-                            "fake tower with strong signal forcing network downgrade. " +
-                            "Matches documented FBI/DHS Stingray deployments.",
-                        matchedIndicators = matchedIndicators
-                    )
-                )
-            }
+        fun add(name: String, confidence: Double, description: String, vararg sources: DetectionResult?) {
+            val independent = sources.filterNotNull().distinctBy { it.details["lineageId"] ?: it.threatType.name }
+            if (independent.size >= 2) patterns.add(ThreatScorer.CompoundPattern(name, confidence, description,
+                independent.map { it.threatType.name }))
         }
-
-        // --- Pattern 2: Silent Interception ---
-        // Known Cell ID (spoofing a real tower) + Signal slightly stronger than expected + Cipher downgrade
-        // The attacker mimics a real tower — harder to detect than classic Stingray.
-        run silentInterception@{
-            val matchedIndicators = mutableListOf<String>()
-            var matchCount = 0
-
-            val fakeBts = resultsByType[ThreatType.FAKE_BTS]?.firstOrNull()
-            // Silent interception uses a KNOWN cell ID (evil twin) — so no unknown_cid,
-            // but there may be signal anomalies or other FakeBts indicators
-            val hasSignalAnomaly = (indicators[ThreatScorer.KEY_SIGNAL_ANOMALY] ?: 0.0) > 0.4
-            if (hasSignalAnomaly) {
-                matchedIndicators.add("signal_anomaly")
-                matchCount++
-            }
-
-            val cipher = resultsByType[ThreatType.CIPHER_ANOMALY]?.firstOrNull()
-            if (cipher != null) {
-                matchedIndicators.add("cipher_downgrade")
-                matchCount++
-            }
-
-            // Check for registration failures (auth issues expected with evil twin)
-            val regFailure = resultsByType[ThreatType.REGISTRATION_FAILURE]?.firstOrNull()
-            if (regFailure != null) {
-                matchedIndicators.add("registration_failure")
-                matchCount++
-            }
-
-            // Check for network integrity issues without a full RAT downgrade
-            val hasNetworkIssues = (indicators[ThreatScorer.KEY_NETWORK_INTEGRITY] ?: 0.0) > 0.5
-            val noRatDowngrade = resultsByType[ThreatType.NETWORK_DOWNGRADE] == null
-            if (hasNetworkIssues && noRatDowngrade) {
-                matchedIndicators.add("network_integrity_degraded")
-                matchCount++
-            }
-
-            // Need cipher anomaly + at least one other for this pattern
-            if (cipher != null && matchCount >= 2) {
-                val confidence = when {
-                    matchCount >= 4 -> 0.90
-                    matchCount >= 3 -> 0.75
-                    else -> 0.60
-                }
-                patterns.add(
-                    ThreatScorer.CompoundPattern(
-                        name = "Silent Interception",
-                        confidence = confidence,
-                        description = "Evil-twin attack: tower spoofing a real cell with " +
-                            "cipher downgrade for silent interception. More subtle than " +
-                            "classic Stingray — attacker mimics legitimate infrastructure.",
-                        matchedIndicators = matchedIndicators
-                    )
-                )
-            }
+        if (fake != null && downgrade != null && fake.details.keys.any { it.startsWith("unknown_cid_") } &&
+            (fake.details.containsKey("missing_neighbors") || signal != null)) {
+            add("Classic Stingray", 0.8, "Tower anomaly coincident with a serving network downgrade.", fake, downgrade)
         }
-
-        // --- Pattern 3: Tracking-Only ---
-        // Repeated registration failures (IMSI requests) + No cipher downgrade
-        // The attacker just wants to know who is nearby, not intercept calls.
-        run trackingOnly@{
-            val matchedIndicators = mutableListOf<String>()
-            var matchCount = 0
-
-            val regFailure = resultsByType[ThreatType.REGISTRATION_FAILURE]?.firstOrNull()
-            if (regFailure != null) {
-                matchedIndicators.add("registration_failures")
-                matchCount++
-            }
-
-            val tracking = resultsByType[ThreatType.TRACKING_PATTERN]?.firstOrNull()
-            if (tracking != null) {
-                matchedIndicators.add("tracking_pattern")
-                matchCount++
-            }
-
-            // Key characteristic: NO cipher anomaly (not intercepting, just harvesting identities)
-            val noCipherIssue = resultsByType[ThreatType.CIPHER_ANOMALY] == null
-            val noNetworkDowngrade = resultsByType[ThreatType.NETWORK_DOWNGRADE] == null
-
-            if (matchCount >= 1 && noCipherIssue && noNetworkDowngrade) {
-                // Must have either reg failure or tracking pattern
-                val hasProtocolIndicator = (indicators[ThreatScorer.KEY_PROTOCOL_VIOLATION] ?: 0.0) > 0.3
-                if (hasProtocolIndicator || matchCount >= 2) {
-                    val confidence = when {
-                        matchCount >= 2 -> 0.75
-                        regFailure != null && regFailure.confidence == Confidence.HIGH -> 0.70
-                        else -> 0.55
-                    }
-                    patterns.add(
-                        ThreatScorer.CompoundPattern(
-                            name = "Tracking-Only",
-                            confidence = confidence,
-                            description = "Identity harvesting without call interception. " +
-                                "Repeated IMSI requests via forced registration failures " +
-                                "but no encryption downgrade. Consistent with location " +
-                                "tracking / mass surveillance deployment.",
-                            matchedIndicators = matchedIndicators
-                        )
-                    )
-                }
-            }
-        }
-
-        // --- Pattern 4: Mobile IMSI Catcher ---
-        // Tower appears and disappears + Signal moves (strength changes at fixed location)
-        // Consistent with a vehicle-mounted or drone-based device.
-        run mobileImsiCatcher@{
-            val matchedIndicators = mutableListOf<String>()
-            var matchCount = 0
-
-            // Check for transient tower indicators
-            val temporal = resultsByType[ThreatType.TEMPORAL_ANOMALY]?.firstOrNull()
-            if (temporal != null &&
-                (temporal.details.containsKey("transient_tower") ||
-                 temporal.details.containsKey("transient_towers"))) {
-                matchedIndicators.add("transient_tower")
-                matchCount++
-            }
-
-            // Tracking pattern with short-duration cells
-            val tracking = resultsByType[ThreatType.TRACKING_PATTERN]?.firstOrNull()
-            if (tracking != null && tracking.details.containsKey("short_duration")) {
-                matchedIndicators.add("short_duration_cell")
-                matchCount++
-            }
-
-            // Signal anomaly (strength changes over time at same location)
-            val signalAnomaly = resultsByType[ThreatType.SIGNAL_ANOMALY]?.firstOrNull()
-            if (signalAnomaly != null) {
-                matchedIndicators.add("signal_deviation")
-                matchCount++
-            }
-
-            // FakeBTS with unknown CID appearing recently
-            val fakeBts = resultsByType[ThreatType.FAKE_BTS]?.firstOrNull()
-            if (fakeBts != null) {
-                // New unknown tower is suspicious for mobile device
-                if (fakeBts.details.keys.any { it.startsWith("unknown_cid") }) {
-                    matchedIndicators.add("unknown_tower")
-                    matchCount++
-                }
-            }
-
-            if (matchCount >= 2 && matchedIndicators.contains("transient_tower")) {
-                val confidence = when {
-                    matchCount >= 4 -> 0.90
-                    matchCount >= 3 -> 0.80
-                    else -> 0.65
-                }
-                patterns.add(
-                    ThreatScorer.CompoundPattern(
-                        name = "Mobile IMSI Catcher",
-                        confidence = confidence,
-                        description = "Transient cell tower with shifting signal characteristics. " +
-                            "Consistent with a vehicle-mounted (Stingray van) or " +
-                            "drone-based (LEER-3 / Dirtbox) IMSI catcher moving " +
-                            "through the area.",
-                        matchedIndicators = matchedIndicators
-                    )
-                )
-            }
-        }
-
+        if (cipher != null) add("Silent Interception", 0.75,
+            "Weak cipher with independent radio evidence. Interception is not confirmed.", cipher, reg, signal)
+        if (cipher == null && downgrade == null) add("Tracking-Only", 0.75,
+            "Registration failures and unusual reselection. No direct evidence of identity requests.", reg, tracking)
+        if (temporal != null) add("Mobile IMSI Catcher", 0.65,
+            "Transient cell with additional anomalies. Source unknown.", temporal, signal, fake,
+            tracking?.takeIf { it.details.containsKey("short_duration") })
         return patterns
     }
-
-    // -----------------------------------------------------------------
-    // Constants
-    // -----------------------------------------------------------------
 
     companion object {
         /**

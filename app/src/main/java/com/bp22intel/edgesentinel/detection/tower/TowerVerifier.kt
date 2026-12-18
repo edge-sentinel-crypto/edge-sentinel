@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -31,9 +31,9 @@ class TowerVerifier @Inject constructor(
         val anomalies: List<String> = emptyList()
     )
 
-    suspend fun verifyTower(mcc: Int, mnc: Int, lac: Int, cid: Int, 
+    suspend fun verifyTower(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String,
                             observedLat: Double? = null, observedLng: Double? = null): VerificationResult {
-        val known = knownTowerDao.findTower(mcc, mnc, lac, cid)
+        val known = knownTowerDao.findTower(mcc, mnc, lac, cid, radio)
         
         if (known == null) {
             // Tower not in database - suspicious

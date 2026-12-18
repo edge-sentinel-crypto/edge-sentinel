@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -19,5 +19,6 @@ data class Alert(
     val summary: String,
     val detailsJson: String,
     val cellId: Long?,
-    val acknowledged: Boolean = false
+    val acknowledged: Boolean = false,
+    val targetKey: String? = null
 )

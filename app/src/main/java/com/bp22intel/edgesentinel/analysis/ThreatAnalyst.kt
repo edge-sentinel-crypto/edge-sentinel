@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -21,28 +21,28 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * AI Threat Analyst — rule-based, fully offline engine that interprets raw
+ * AI Threat Analyst - rule-based, fully offline engine that interprets raw
  * detection data and produces plain-English situation assessments.
  *
  * Think of this as the intelligence analyst sitting between the raw sensor
  * feeds (detectors) and the executive dashboard (UI). Detectors say *what*
  * happened; the analyst explains *what it means* and *what to do about it*.
  *
- * All analysis is deterministic and runs on-device — no network calls.
+ * All analysis is deterministic and runs on-device - no network calls.
  *
  * ## Research basis (v2)
  *
  * Individual alert analysis incorporates findings from:
- * - NDSS 2025 — IMSI-catcher identity-exposing message characterisation
- * - SMDFbs (Sensors 2023) — specification-based FBS misbehaviour detection
- * - ICCCN 2024 — SIB1 broadcast anomaly fingerprinting
- * - Apple-Google Joint Spec (May 2024) — unwanted BLE tracker detection
- * - AirCatch (arXiv 2602.07656, Feb 2026) — tracker device masquerading
+ * - NDSS 2025 - IMSI-catcher identity-exposing message characterisation
+ * - SMDFbs (Sensors 2023) - specification-based FBS misbehaviour detection
+ * - ICCCN 2024 - SIB1 broadcast anomaly fingerprinting
+ * - Apple-Google Joint Spec (May 2024) - unwanted BLE tracker detection
+ * - AirCatch (arXiv 2602.07656, Feb 2026) - tracker device masquerading
  * - Forest Blizzard DNS hijacking campaign (April 2026)
  *
  * Situation analysis incorporates:
- * - FBSDetector / "Gotta Detect 'Em All" (Purdue, arXiv 2401.04958) — multi-step chains
- * - Shaik et al. (NDSS 2016) + Rupprecht et al. (IEEE S&P 2019) — LTE Layer 2 attacks
+ * - FBSDetector / "Gotta Detect 'Em All" (Purdue, arXiv 2401.04958) - multi-step chains
+ * - Shaik et al. (NDSS 2016) + Rupprecht et al. (IEEE S&P 2019) - LTE Layer 2 attacks
  * - Temporal, geographic, and attack-chain correlation logic
  */
 @Singleton
@@ -145,7 +145,7 @@ class ThreatAnalyst @Inject constructor(
 
     /**
      * Synthesise multiple alerts and environmental context into a holistic
-     * situation brief — the "big picture" for the user.
+     * situation brief - the "big picture" for the user.
      *
      * Incorporates multi-step attack chain recognition (FBSDetector, Purdue 2025),
      * temporal correlation, geographic persistence analysis, and deliberate-
@@ -160,24 +160,33 @@ class ThreatAnalyst @Inject constructor(
         cellInfo: CellTower?,
         isMoving: Boolean
     ): SituationBrief {
+        val now = System.currentTimeMillis()
+        val alerts = alerts.filter { !it.acknowledged && now - it.timestamp in 0..300_000L }
+            .distinctBy { it.detailsJson.parseJsonSafe().optString("lineageId").ifBlank { "${it.targetKey}:${it.timestamp}:${it.threatType}" } }
+        val related = alerts.filter { alert ->
+            val d = alert.detailsJson.parseJsonSafe()
+            !alert.targetKey.isNullOrBlank() && !d.optBoolean("protocolOnly") && !d.optBoolean("targetUnresolved") &&
+                alert.threatType != ThreatType.COMPOUND_PATTERN &&
+                (alert.threatType != ThreatType.REGISTRATION_FAILURE || d.optBoolean("observedFailure")) &&
+                (alert.threatType != ThreatType.CIPHER_ANOMALY || d.optBoolean("cipherConfirmed"))
+        }.groupBy { it.targetKey }.values
         if (alerts.isEmpty()) {
             return SituationBrief(
-                summary = "No active alerts. Your cellular environment looks normal.",
+                summary = "No recent active alerts. Check sensor coverage before drawing conclusions.",
                 overallRisk = RiskLevel.LOW,
                 topConcerns = emptyList(),
-                recommendations = listOf("No action needed — carry on as normal."),
+                recommendations = listOf("No action needed - carry on as normal."),
                 allClear = true
             )
         }
 
-        // Analyse each alert individually (sync — no FP filter in situation brief;
+        // Analyse each alert individually (sync - no FP filter in situation brief;
         // suppressed alerts are already filtered out by MonitoringService).
         val analyses = alerts.map { analyzeAlert(it) }
         var highestRisk = analyses.maxOf { it.riskLevel }
 
         // ── Attack chain recognition ────────────────────────────────────
-        val threatTypes = alerts.map { it.threatType }.toSet()
-        val detectedChains = detectAttackChains(threatTypes)
+        val detectedChains = related.flatMap { group -> detectAttackChains(group.map { it.threatType }.toSet()) }.distinct()
 
         // If we matched a known chain, escalate to at least CRITICAL.
         if (detectedChains.isNotEmpty()) {
@@ -185,13 +194,13 @@ class ThreatAnalyst @Inject constructor(
         }
 
         // ── Deliberate downgrade cross-reference (Shaik + Rupprecht) ────
-        val hasDeliberateDowngrade = detectDeliberateDowngrade(alerts)
+        val hasDeliberateDowngrade = related.any(::detectDeliberateDowngrade)
         if (hasDeliberateDowngrade) {
             highestRisk = maxOf(highestRisk, RiskLevel.CRITICAL)
         }
 
         // ── Temporal correlation ────────────────────────────────────────
-        val temporalCorrelation = detectTemporalCorrelation(alerts)
+        val temporalCorrelation = related.any(::detectTemporalCorrelation)
 
         // Multiple distinct alert types within a tight window → escalate.
         if (temporalCorrelation) {
@@ -230,7 +239,7 @@ class ThreatAnalyst @Inject constructor(
     // ──────────────────────────────────────────────────────────────────────
 
     /**
-     * FAKE_BTS — potential rogue base station / IMSI catcher.
+     * FAKE_BTS - potential rogue base station / IMSI catcher.
      *
      * Key signals: unusually high signal strength while stationary suggests
      * a nearby portable transmitter. Moving through a strong-signal area
@@ -246,14 +255,14 @@ class ThreatAnalyst @Inject constructor(
         val nearbyTowerCount = details.optInt("nearbyTowerCount", -1)
         val isHighSignal = signalStrength != Int.MIN_VALUE && signalStrength > -60
 
-        // NDSS 2025 — rapid identity request pattern.
+        // NDSS 2025 - rapid identity request pattern.
         // If the BTS sent >1 identity request within a 60-second window, this
         // matches the 53 identity-exposing NAS/RRC messages characterised by
         // the NDSS research. Legitimate towers rarely re-request SUPI/IMSI.
         val identityRequestCount = details.optInt("identityRequestCount", 0)
         val hasRapidIdentityRequests = identityRequestCount > 1
 
-        // ICCCN 2024 — SIB1 broadcast anomaly.
+        // ICCCN 2024 - SIB1 broadcast anomaly.
         // Fake base stations frequently have misconfigured or cloned SIB1
         // parameters that don't match the real network's broadcast.
         val sib1Anomaly = details.optBoolean("sib1Anomaly", false)
@@ -299,7 +308,7 @@ class ThreatAnalyst @Inject constructor(
         // NDSS 2025: append identity-request context.
         if (hasRapidIdentityRequests) {
             plainEnglish += " This tower sent $identityRequestCount identity requests in rapid " +
-                "succession — legitimate towers rarely re-request your device identity."
+                "succession - legitimate towers rarely re-request your device identity."
         }
 
         val recommendation = when (riskLevel) {
@@ -340,7 +349,7 @@ class ThreatAnalyst @Inject constructor(
     }
 
     /**
-     * NETWORK_DOWNGRADE — forced fallback from 4G/5G to an older protocol.
+     * NETWORK_DOWNGRADE - forced fallback from 4G/5G to an older protocol.
      *
      * In urban areas this shouldn't happen (dense 4G/5G coverage), so it's
      * more concerning. In rural areas it may be normal coverage gaps.
@@ -351,9 +360,9 @@ class ThreatAnalyst @Inject constructor(
     private fun analyzeNetworkDowngrade(alert: Alert, details: JSONObject): AlertAnalysis {
         val fromNetwork = details.optString("fromNetwork", "")
         val toNetwork = details.optString("toNetwork", "")
-        val isUrban = details.optBoolean("isUrban", true) // Default to urban (more cautious)
+        val isUrban = details.optBoolean("isUrban", false)
 
-        // Forest Blizzard (April 2026) — DNS resolution anomaly context.
+        // Forest Blizzard (April 2026) - DNS resolution anomaly context.
         val dnsAnomaly = details.optBoolean("dnsAnomaly", false)
 
         val isSevereDowngrade = toNetwork in listOf("GSM", "2G", "CDMA")
@@ -391,7 +400,7 @@ class ThreatAnalyst @Inject constructor(
 
         val recommendation = when (riskLevel) {
             RiskLevel.HIGH ->
-                "Avoid phone calls and standard SMS — they may not be encrypted. " +
+                "Avoid phone calls and standard SMS - they may not be encrypted. " +
                 "Use end-to-end encrypted apps (Signal, WhatsApp) for all communication."
             RiskLevel.MEDIUM ->
                 "Be cautious with sensitive calls. Prefer encrypted messaging apps " +
@@ -421,7 +430,7 @@ class ThreatAnalyst @Inject constructor(
     }
 
     /**
-     * SILENT_SMS — invisible text message used for location pinging.
+     * SILENT_SMS - invisible text message used for location pinging.
      *
      * Always concerning. These are a well-documented surveillance technique:
      * the target's phone processes them but shows no notification.
@@ -438,7 +447,7 @@ class ThreatAnalyst @Inject constructor(
         val plainEnglish = when {
             count >= 5 ->
                 "Multiple invisible messages ($count) have been sent to your phone in a " +
-                "short period. This is a strong indicator of active location tracking — " +
+                "short period. This is a strong indicator of active location tracking - " +
                 "someone is pinging your device to determine where you are."
             count >= 2 ->
                 "Several silent messages ($count) were detected. These invisible texts are " +
@@ -478,11 +487,11 @@ class ThreatAnalyst @Inject constructor(
     }
 
     /**
-     * TRACKING_PATTERN — Location tracking indicators, including LAC oscillation
+     * TRACKING_PATTERN - Location tracking indicators, including LAC oscillation
      * and BLE unwanted-tracker detection.
      *
      * While stationary, rapid LAC changes mean the network (or something
-     * impersonating it) is repeatedly re-registering the device — a classic
+     * impersonating it) is repeatedly re-registering the device - a classic
      * triangulation technique. While driving, LAC changes are expected.
      *
      * Research enhancements:
@@ -493,10 +502,10 @@ class ThreatAnalyst @Inject constructor(
         val isMoving = details.optBoolean("isMoving", false)
         val lacChanges = details.optInt("lacChanges", 0)
 
-        // Apple-Google Joint Spec — BLE unwanted tracker detection.
+        // Apple-Google Joint Spec - BLE unwanted tracker detection.
         // The spec defines standardised advertisement patterns for AirTag,
         // SmartTag, Tile, and other DULT-compliant trackers.
-        val bleTrackerType = details.optString("bleTrackerType", "").lowercase()
+        val bleTrackerType = details.optString("bleTrackerType", "").lowercase(java.util.Locale.ROOT)
         val hasBleTracker = bleTrackerType.isNotEmpty()
         val durationMinutes = details.optInt("durationMinutes", 0)
         val locationCount = details.optInt("locationCount", 0)
@@ -557,7 +566,7 @@ class ThreatAnalyst @Inject constructor(
                 !isMoving && riskLevel >= RiskLevel.HIGH ->
                     "Your phone is repeatedly re-registering with different network zones " +
                     "even though you haven't moved. This pattern is used to triangulate " +
-                    "your exact location — someone may be actively tracking you."
+                    "your exact location - someone may be actively tracking you."
                 !isMoving ->
                     "Some unusual network zone switching was detected while you're stationary. " +
                     "This could indicate location tracking, but the pattern isn't conclusive yet."
@@ -605,7 +614,7 @@ class ThreatAnalyst @Inject constructor(
             if (isBleTrackerAlert) {
                 add("Unwanted ${trackerLabel.removePrefix("a ").removePrefix("an ")} placed in your belongings")
                 add("Someone else's lost tracker travelling near you")
-                // AirCatch (2026) — device masquerading.
+                // AirCatch (2026) - device masquerading.
                 add("Tracker may be masquerading as a legitimate device (AirCatch 2026 finding)")
             }
             if (!isMoving && !isBleTrackerAlert) {
@@ -630,16 +639,19 @@ class ThreatAnalyst @Inject constructor(
     }
 
     /**
-     * CIPHER_ANOMALY — encryption weakened or removed on the air interface.
+     * CIPHER_ANOMALY - encryption weakened or removed on the air interface.
      *
      * Null cipher (A5/0 or equivalent) = critical, the call is in the clear.
      * Downgrade to A5/1 (broken) = high. Anything else = medium.
      */
     private fun analyzeCipherAnomaly(alert: Alert, details: JSONObject): AlertAnalysis {
-        val cipher = details.optString("cipher", "").uppercase()
-        val previousCipher = details.optString("previousCipher", "").uppercase()
+        val cipher = details.optString("cipher", details.optString("cipher_algorithm")).uppercase(java.util.Locale.ROOT)
+        val previousCipher = details.optString("previousCipher", "").uppercase(java.util.Locale.ROOT)
 
-        val isNullCipher = cipher in listOf("A5/0", "A50", "NONE", "NULL", "")
+        if (cipher.isBlank() || details.optBoolean("protocolOnly")) return AlertAnalysis(
+            "Cipher data is unavailable. A protocol observation does not establish loss of encryption.",
+            RiskLevel.MEDIUM, "Verify cipher status independently.", 0.4f, emptyList(), false)
+        val isNullCipher = cipher in listOf("A5/0", "A50", "NONE", "NULL")
         val isWeakCipher = cipher in listOf("A5/1", "A51")
 
         val riskLevel = when {
@@ -681,7 +693,7 @@ class ThreatAnalyst @Inject constructor(
 
         val possibleCauses = buildList {
             if (isNullCipher) {
-                add("Active interception — someone is stripping encryption to eavesdrop")
+                add("Active interception - someone is stripping encryption to eavesdrop")
                 add("Misconfigured cell tower (rare but possible)")
             }
             if (isWeakCipher) {
@@ -703,7 +715,7 @@ class ThreatAnalyst @Inject constructor(
     }
 
     /**
-     * SIGNAL_ANOMALY — unexpected signal strength patterns.
+     * SIGNAL_ANOMALY - unexpected signal strength patterns.
      *
      * A brand-new tower appearing with very high signal is suspicious (portable
      * transmitter). General fluctuations are usually just the RF environment.
@@ -727,7 +739,7 @@ class ThreatAnalyst @Inject constructor(
         val plainEnglish = when {
             isNewTower && isHighSignal ->
                 "A previously unseen cell tower just appeared with an unusually strong " +
-                "signal. New towers don't normally appear overnight with high power — " +
+                "signal. New towers don't normally appear overnight with high power - " +
                 "this could be a portable surveillance device."
             isNewTower ->
                 "A new cell tower was detected in your area that wasn't seen before. " +
@@ -770,7 +782,7 @@ class ThreatAnalyst @Inject constructor(
     }
 
     /**
-     * NR_ANOMALY — 5G-specific anomalies, typically unexpected downgrades.
+     * NR_ANOMALY - 5G-specific anomalies, typically unexpected downgrades.
      *
      * Losing 5G in an urban area with known coverage is suspicious.
      * In rural/fringe areas, 5G drop to 4G is common and expected.
@@ -780,19 +792,19 @@ class ThreatAnalyst @Inject constructor(
      * - Forest Blizzard (April 2026): DNS hijacking context
      */
     private fun analyzeNrAnomaly(alert: Alert, details: JSONObject): AlertAnalysis {
-        val isUrban = details.optBoolean("isUrban", true)
-        val fromNr = details.optBoolean("from5G", true)
-        val toNetwork = details.optString("toNetwork", "LTE")
-        val isDowngradeToLegacy = toNetwork.uppercase() in listOf("GSM", "2G", "CDMA", "WCDMA", "3G")
+        val isUrban = details.optBoolean("isUrban", false)
+        val fromNr = details.optBoolean("from5G", false)
+        val toNetwork = details.optString("toNetwork", "unknown")
+        val isDowngradeToLegacy = toNetwork.uppercase(java.util.Locale.ROOT) in listOf("GSM", "2G", "CDMA", "WCDMA", "3G")
 
-        // SMDFbs (Sensors 2023) — RRC protocol state machine violation detection.
+        // SMDFbs (Sensors 2023) - RRC protocol state machine violation detection.
         // The 5G RRC state machine has well-defined transitions. Violations
         // (e.g., RRC_CONNECTED → RRC_IDLE without a proper RRCRelease) are
         // a strong indicator of a fake base station at 98% detection accuracy.
         val rrcStateViolation = details.optBoolean("rrcStateViolation", false)
         val stateTransitionAnomaly = details.optBoolean("stateTransitionAnomaly", false)
 
-        // Forest Blizzard (April 2026) — DNS hijacking context.
+        // Forest Blizzard (April 2026) - DNS hijacking context.
         val dnsAnomaly = details.optBoolean("dnsAnomaly", false)
 
         var riskLevel = when {
@@ -810,6 +822,7 @@ class ThreatAnalyst @Inject constructor(
         val shouldWorry = riskLevel >= RiskLevel.HIGH
 
         var plainEnglish = when {
+            !fromNr -> "An NR radio anomaly was observed. No 5G downgrade is established."
             isUrban && isDowngradeToLegacy ->
                 "Your 5G connection was dropped all the way to $toNetwork in an area " +
                 "with good 5G coverage. Skipping past 4G to a legacy network is highly " +
@@ -828,7 +841,7 @@ class ThreatAnalyst @Inject constructor(
         // SMDFbs: append RRC violation context.
         if (rrcStateViolation) {
             plainEnglish += " The 5G protocol state machine detected an illegal state " +
-                "transition — this is a strong indicator of a fake base station."
+                "transition - this is a strong indicator of a fake base station."
         }
         if (stateTransitionAnomaly) {
             plainEnglish += " An unexpected RRC state transition was observed (e.g., " +
@@ -843,7 +856,7 @@ class ThreatAnalyst @Inject constructor(
 
         val recommendation = when (riskLevel) {
             RiskLevel.HIGH ->
-                "Avoid sensitive calls — your connection's security has been significantly " +
+                "Avoid sensitive calls - your connection's security has been significantly " +
                 "weakened. Use encrypted messaging apps and monitor for additional alerts."
             RiskLevel.MEDIUM ->
                 "Monitor the situation. If your connection doesn't return to 5G soon " +
@@ -946,8 +959,8 @@ class ThreatAnalyst @Inject constructor(
 
         return downgradeAlerts.any { alert ->
             val details = alert.detailsJson.parseJsonSafe()
-            val fromNetwork = details.optString("fromNetwork", "").uppercase()
-            val toNetwork = details.optString("toNetwork", "").uppercase()
+            val fromNetwork = details.optString("fromNetwork", "").uppercase(java.util.Locale.ROOT)
+            val toNetwork = details.optString("toNetwork", "").uppercase(java.util.Locale.ROOT)
             val fromModern = fromNetwork in listOf("5G", "NR", "LTE", "4G")
             val toLegacy = toNetwork in listOf("GSM", "2G", "CDMA")
             fromModern && toLegacy
@@ -961,7 +974,7 @@ class ThreatAnalyst @Inject constructor(
     private fun detectTemporalCorrelation(alerts: List<Alert>): Boolean {
         if (alerts.size < 2) return false
 
-        // Group by threat type — we need at least 2 different types.
+        // Group by threat type - we need at least 2 different types.
         val distinctTypes = alerts.map { it.threatType }.distinct()
         if (distinctTypes.size < 2) return false
 
@@ -988,7 +1001,7 @@ class ThreatAnalyst @Inject constructor(
 
         // Count alerts per cell ID (excluding null).
         val cellCounts = alerts
-            .mapNotNull { it.cellId }
+            .mapNotNull { it.targetKey?.takeIf { key -> key.startsWith("cell:") } }
             .groupingBy { it }
             .eachCount()
 
@@ -1013,7 +1026,7 @@ class ThreatAnalyst @Inject constructor(
     ): List<String> {
         val concerns = mutableListOf<String>()
 
-        // Attack chains are the most important — lead with them.
+        // Attack chains are the most important - lead with them.
         for (chain in detectedChains) {
             concerns.add(chain.description)
         }
@@ -1025,7 +1038,7 @@ class ThreatAnalyst @Inject constructor(
             }) {
             concerns.add(
                 "Network downgrade from a modern network to 2G occurred alongside an " +
-                "encryption anomaly — this is almost certainly a deliberate attack to " +
+                "encryption anomaly - this is almost certainly a deliberate attack to " +
                 "strip your connection's security."
             )
         }
@@ -1033,7 +1046,7 @@ class ThreatAnalyst @Inject constructor(
         // Temporal correlation.
         if (temporalCorrelation) {
             concerns.add(
-                "Multiple threat indicators detected within a narrow time window — " +
+                "Multiple threat indicators detected within a narrow time window - " +
                 "this suggests a coordinated rather than coincidental event."
             )
         }
@@ -1087,7 +1100,7 @@ class ThreatAnalyst @Inject constructor(
                     val chainNames = detectedChains.joinToString("; ") { it.name }
                     append("Attack chain identified: $chainNames. ")
                 } else if (threatTypes.size > 1) {
-                    append("Multiple attack indicators present — this may be a coordinated effort. ")
+                    append("Multiple attack indicators present - this may be a coordinated effort. ")
                 }
 
                 if (hasDeliberateDowngrade) {
@@ -1100,7 +1113,7 @@ class ThreatAnalyst @Inject constructor(
                 }
 
                 if (geoPersistence) {
-                    append("This location has seen repeated alerts — the threat appears persistent. ")
+                    append("This location has seen repeated alerts - the threat appears persistent. ")
                 }
 
                 append("Take protective action now.")
@@ -1174,7 +1187,7 @@ class ThreatAnalyst @Inject constructor(
             if (encrypted !in recs) recs.add(0.coerceAtMost(recs.size), encrypted)
         }
         if (highestRisk >= RiskLevel.CRITICAL && !isMoving) {
-            val relocate = "Consider relocating — move at least several blocks and check if alerts clear."
+            val relocate = "Consider relocating - move at least several blocks and check if alerts clear."
             if (relocate !in recs) recs.add(1.coerceAtMost(recs.size), relocate)
         }
 
@@ -1194,7 +1207,12 @@ class ThreatAnalyst @Inject constructor(
     // -----------------------------------------------------------------
 
     private fun analyzeRegistrationFailure(alert: Alert, details: JSONObject): AlertAnalysis {
-        val isSynchFailure = details.optBoolean("synch_failure", false) ||
+        if (details.optBoolean("protocolOnly", false)) return AlertAnalysis(alert.summary, RiskLevel.MEDIUM,
+            "Verify the protocol observation independently. Cipher status is unknown.", 0.5f, emptyList(), false)
+        if (details.has("observedFailure") && !details.optBoolean("observedFailure")) return AlertAnalysis(
+            "Service availability changed repeatedly. No registration rejection was observed.", RiskLevel.LOW,
+            "Check coverage and carrier status.", 0.4f, emptyList(), false)
+        val isSynchFailure = details.optBoolean("synch_failure", details.has("synch_failure")) ||
             details.optBoolean("auth_reject", false)
         val failureCount = details.optInt("failure_count", 1)
 
@@ -1205,7 +1223,7 @@ class ThreatAnalyst @Inject constructor(
         }
 
         val plainEnglish = if (isSynchFailure) {
-            "Your phone failed mutual authentication with a cell tower — the tower " +
+            "Your phone failed mutual authentication with a cell tower - the tower " +
             "could not prove it belongs to your carrier. This is a strong indicator " +
             "of a fake base station. Legitimate towers never fail authentication."
         } else {
@@ -1262,14 +1280,14 @@ class ThreatAnalyst @Inject constructor(
         val plainEnglish = when {
             hasTransient ->
                 "A cell tower appeared briefly and then disappeared. Real towers are " +
-                "permanent infrastructure — they don't vanish. This is consistent with " +
+                "permanent infrastructure - they don't vanish. This is consistent with " +
                 "a portable or vehicle-mounted surveillance device."
             hasCellCycling ->
                 "Your phone is rapidly switching between cell towers even though you're " +
                 "not moving. This can happen when a device is trying to force your " +
                 "phone to connect to it by disrupting your current connection."
             hasSignalInstability ->
-                "Unusual signal instability detected — the kind typically produced by " +
+                "Unusual signal instability detected - the kind typically produced by " +
                 "SDR (software-defined radio) hardware rather than carrier-grade " +
                 "base station equipment."
             else ->
@@ -1350,7 +1368,7 @@ class ThreatAnalyst @Inject constructor(
             hasDuplicate ->
                 "Two transmitters are broadcasting the same Cell ID with different " +
                 "Physical Cell IDs. This is definitive evidence of cell identity " +
-                "spoofing — someone has cloned a real tower's identity. This is " +
+                "spoofing - someone has cloned a real tower's identity. This is " +
                 "the most sophisticated form of IMSI catcher attack."
             hasBandChange ->
                 "A tower you've connected to many times before is suddenly broadcasting " +
@@ -1359,7 +1377,7 @@ class ThreatAnalyst @Inject constructor(
                 "spoofing this tower's identity from a different device."
             hasTacChange ->
                 "A known cell tower has appeared under a different Tracking Area Code. " +
-                "Carriers don't reassign TACs for existing towers — this is strong " +
+                "Carriers don't reassign TACs for existing towers - this is strong " +
                 "evidence that a fake transmitter is broadcasting this tower's identity."
             hasGeoDisplacement && hasSignalAnomaly ->
                 "A known tower is producing an abnormally strong signal AND appears " +
@@ -1387,7 +1405,7 @@ class ThreatAnalyst @Inject constructor(
             RiskLevel.CRITICAL ->
                 "This is near-certain spoofing. Switch to airplane mode immediately, " +
                 "use WiFi for communications, and leave the area if possible. Report " +
-                "this detection — it is strong evidence of active surveillance."
+                "this detection - it is strong evidence of active surveillance."
             RiskLevel.HIGH ->
                 "This is highly suspicious. Use encrypted messaging apps only, avoid " +
                 "making phone calls, and monitor whether this anomaly persists. If " +
@@ -1428,7 +1446,7 @@ class ThreatAnalyst @Inject constructor(
 
     private fun analyzeCompoundPattern(alert: Alert, details: JSONObject): AlertAnalysis {
         val patternName = details.optString("compound_pattern", "Unknown")
-        val confidence = details.optString("compound_confidence", "0.5").toDoubleOrNull() ?: 0.5
+        val confidence = details.optString("compound_confidence", "0.5").replace(',', '.').toDoubleOrNull() ?: 0.5
         val matchedIndicators = details.optString("matched_indicators", "")
 
         val riskLevel = when {
@@ -1448,7 +1466,7 @@ class ThreatAnalyst @Inject constructor(
                 "silent call interception. This is a sophisticated attack where the " +
                 "attacker clones a legitimate tower's identity to avoid basic detection."
             "Tracking-Only" ->
-                "A pattern consistent with identity harvesting was detected — your phone " +
+                "A pattern consistent with identity harvesting was detected - your phone " +
                 "is being repeatedly asked to identify itself without any interception. " +
                 "Someone may be conducting mass surveillance to track who is in this area."
             "Mobile IMSI Catcher" ->
@@ -1516,7 +1534,7 @@ class ThreatAnalyst @Inject constructor(
         }
     }
 
-    /** Pluralise helper — returns "s" for counts != 1. */
+    /** Pluralise helper - returns "s" for counts != 1. */
     private fun Int.plural(): String = if (this == 1) "" else "s"
 
     /** Safely parse a JSON string, returning an empty object on failure. */

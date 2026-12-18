@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,6 +10,8 @@
 
 package com.bp22intel.edgesentinel.ui.map
 
+import androidx.compose.foundation.gestures.detectTapGestures
+import com.bp22intel.edgesentinel.service.FieldPolicy
 import com.bp22intel.edgesentinel.ui.utils.TimeFormatUtils
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -119,6 +121,13 @@ fun ThreatMapScreen(
     onBack: () -> Unit = {},
     onNavigateToSweep: () -> Unit = {}
 ) {
+    androidx.lifecycle.compose.LifecycleResumeEffect(viewModel) {
+        viewModel.resumeMap()
+        onPauseOrDispose { viewModel.pauseMap() }
+    }
+    val fix by viewModel.fixDescription.collectAsStateWithLifecycle()
+    val pack by OfflineMbtilesManager.pack.collectAsStateWithLifecycle()
+    val quiet by FieldPolicy.quiet.collectAsStateWithLifecycle()
     val threats by viewModel.geolocatedThreats.collectAsStateWithLifecycle()
     val userLocation by viewModel.userLocation.collectAsStateWithLifecycle()
     val heatMapPoints by viewModel.heatMapPoints.collectAsStateWithLifecycle()
@@ -126,6 +135,9 @@ fun ThreatMapScreen(
     var viewMode by rememberSaveable { mutableStateOf(MapViewMode.RADAR) }
     var heatMapEnabled by rememberSaveable { mutableStateOf(false) }
 
+    LaunchedEffect(threats, viewMode) {
+        if (selectedThreat !in threats || viewMode == MapViewMode.MAP) selectedThreat = null
+    }
     // Live network connectivity observer for map mode
     val context = LocalContext.current
     var isNetworkAvailable by remember {
@@ -285,6 +297,9 @@ fun ThreatMapScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
+            Text(fix, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            if (viewMode == MapViewMode.MAP) Text(pack?.description ?: if (quiet) "Network-Quiet: cached tiles only" else "Online OpenStreetMap",
+                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             // Tactical Radar / Map Display
             Box(
                 modifier = Modifier
@@ -378,7 +393,9 @@ fun ThreatMapScreen(
                             onThreatClick = { threat ->
                                 selectedThreat = threat
                             },
-                            isNetworkAvailable = isNetworkAvailable,
+                            selectedThreat = selectedThreat,
+                            onDismiss = { selectedThreat = null },
+                            isNetworkAvailable = isNetworkAvailable || quiet || pack != null,
                             heatMapPoints = heatMapPoints,
                             heatMapEnabled = heatMapEnabled,
                             modifier = Modifier.fillMaxSize()
@@ -434,6 +451,16 @@ private fun TacticalRadarCanvas(
     Canvas(
         modifier = Modifier
             .fillMaxSize()
+            .pointerInput(threats, userLocation, maxRangeMeters) {
+                detectTapGestures { tap ->
+                    if (!isValidCoordinate(userLocation.first, userLocation.second)) return@detectTapGestures
+                    val center = Offset(size.width / 2f, size.height / 2f)
+                    val radius = min(size.width, size.height) / 2f - 32.dp.toPx()
+                    threats.mapNotNull { threat ->
+                        project(userLocation, threat, center, radius, maxRangeMeters)?.let { threat to (it - tap).getDistance() }
+                    }.minByOrNull { it.second }?.takeIf { it.second <= 24.dp.toPx() }?.let { onThreatClick(it.first) }
+                }
+            }
             .pointerInput(Unit) {
                 detectTransformGestures { _, _, zoom, _ ->
                     if (zoom < 0.95f) onZoomOut()
@@ -457,11 +484,11 @@ private fun TacticalRadarCanvas(
         }
 
         // Draw user position (pulsing center dot)
-        drawUserPosition(center)
+        if (validFix) drawUserPosition(center)
 
         // Draw threats
         if (validFix) {
-            drawThreats(threats, center, radius, maxRangeMeters, userLocation, onThreatClick)
+            drawThreats(threats, center, radius, maxRangeMeters, userLocation)
         }
         
         // Draw radar sweep
@@ -472,7 +499,7 @@ private fun TacticalRadarCanvas(
 private fun DrawScope.drawRadarGrid(center: Offset, radius: Float, maxRangeMeters: Double) {
     val gridColor = StatusClear.copy(alpha = 0.3f)
     
-    // Dynamic concentric circles — always 4 rings evenly spaced to the edge
+    // Dynamic concentric circles - always 4 rings evenly spaced to the edge
     val ringCount = 4
     val visibleRanges = (1..ringCount).map { i ->
         (maxRangeMeters * i / ringCount)
@@ -575,24 +602,10 @@ private fun DrawScope.drawThreats(
     center: Offset,
     radius: Float,
     maxRangeMeters: Double,
-    userLocation: Pair<Double, Double>,
-    onThreatClick: (GeolocatedThreat) -> Unit
+    userLocation: Pair<Double, Double>
 ) {
     threats.forEach { threat ->
-        // Calculate relative position (simplified - in real app would use proper geo calculations)
-        val distance = calculateDistance(userLocation, Pair(threat.latitude, threat.longitude))
-        if (distance <= maxRangeMeters) {
-            val normalizedDistance = (distance / maxRangeMeters).toFloat()
-            val threatRadius = normalizedDistance * radius
-            
-            // Simple bearing calculation (would need proper geo calculations in real app)
-            val bearing = calculateBearing(userLocation, Pair(threat.latitude, threat.longitude))
-            val radians = Math.toRadians(bearing)
-            
-            val threatX = center.x + threatRadius * sin(radians).toFloat()
-            val threatY = center.y - threatRadius * cos(radians).toFloat()
-            val threatCenter = Offset(threatX, threatY)
-            
+        project(userLocation, threat, center, radius, maxRangeMeters)?.let { threatCenter ->
             // Threat color based on level
             val threatColor = when (threat.threatLevel) {
                 ThreatLevel.CLEAR -> StatusClear
@@ -918,25 +931,20 @@ private fun DrawScope.drawHeatMapOnRadar(
     }
 }
 
-// Helper functions for geo calculations (simplified - would need proper implementation)
-private fun calculateDistance(
-    location1: Pair<Double, Double>,
-    location2: Pair<Double, Double>
-): Double {
-    // Simplified distance calculation - in real app would use Haversine formula
-    val deltaLat = location2.first - location1.first
-    val deltaLng = location2.second - location1.second
-    return kotlin.math.sqrt(deltaLat * deltaLat + deltaLng * deltaLng) * 111000 // Rough conversion to meters
+internal fun radarVector(from: Pair<Double, Double>, to: Pair<Double, Double>): Pair<Double, Double> {
+    val longitude = (to.second - from.second + 540.0) % 360.0 - 180.0
+    val east = Math.toRadians(longitude) * cos(Math.toRadians(from.first)) * 6_371_000
+    val north = Math.toRadians(to.first - from.first) * 6_371_000
+    return east to north
 }
 
-private fun calculateBearing(
-    location1: Pair<Double, Double>,
-    location2: Pair<Double, Double>
-): Double {
-    // Simplified bearing calculation - in real app would use proper geo calculations
-    val deltaLng = location2.second - location1.second
-    val deltaLat = location2.first - location1.first
-    return Math.toDegrees(kotlin.math.atan2(deltaLng, deltaLat))
-}
+private fun calculateDistance(from: Pair<Double, Double>, to: Pair<Double, Double>) =
+    radarVector(from, to).let { kotlin.math.hypot(it.first, it.second) }
+private fun calculateBearing(from: Pair<Double, Double>, to: Pair<Double, Double>) =
+    radarVector(from, to).let { Math.toDegrees(kotlin.math.atan2(it.first, it.second)) }
 
-// formatTimestamp removed — use TimeFormatUtils.formatRelativeTimeCompact()
+private fun project(origin: Pair<Double, Double>, threat: GeolocatedThreat, center: Offset, radius: Float, range: Double): Offset? {
+    val (east, north) = radarVector(origin, threat.latitude to threat.longitude)
+    if (kotlin.math.hypot(east, north) > range || radius <= 0) return null
+    return center + Offset((east * radius / range).toFloat(), (-north * radius / range).toFloat())
+}

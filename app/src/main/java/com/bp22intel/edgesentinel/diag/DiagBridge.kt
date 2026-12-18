@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -11,6 +11,16 @@
 package com.bp22intel.edgesentinel.diag
 
 import android.util.Log
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -21,22 +31,20 @@ import javax.inject.Singleton
  * the Qualcomm DIAG port (/dev/diag). All operations check for root access
  * and device availability before attempting native calls.
  *
- * Usage flow:
- *   1. Check [isAvailable] to see if DIAG capture is possible
- *   2. Call [open] to start a DIAG session
- *   3. Call [read] in a loop to receive baseband messages
- *   4. Optionally call [write] to send DIAG commands (e.g., log mask setup)
- *   5. Call [close] when done
- *
- * On non-rooted devices, [isAvailable] returns false and all operations
- * return graceful defaults (null/false) rather than throwing.
+ * [readBatch] owns an entire scan. The worker and foreground service can overlap,
+ * but cannot close each other's device or prompt for root on the main thread.
+ * Missing library, device or root access makes the batch unavailable.
  */
 @Singleton
 class DiagBridge @Inject constructor(
     private val rootChecker: RootChecker,
+    private val settings: DataStore<Preferences>,
 ) {
 
+    private val session = Mutex()
+
     companion object {
+        private val ADVANCED_MODE = booleanPreferencesKey("advanced_mode")
         private const val TAG = "DiagBridge"
         private var libraryLoaded = false
 
@@ -52,44 +60,27 @@ class DiagBridge @Inject constructor(
         }
     }
 
-    /**
-     * Whether the DIAG interface is available on this device.
-     * Requires: native library loaded, root access, and /dev/diag present.
-     */
-    val isAvailable: Boolean
-        get() {
-            if (!libraryLoaded) return false
-            if (!rootChecker.isRooted) return false
-            return nativeCheckDiagDevice()
+    /** The root probe is opt-in. Release the descriptor even on scan cancellation. */
+    suspend fun readBatch(): ByteArray? = withContext(Dispatchers.IO) {
+        session.withLock {
+            if (!libraryLoaded || !nativeCheckDiagDevice()) return@withLock null
+            if (settings.data.first()[ADVANCED_MODE] != true) return@withLock null
+            if (!runInterruptible { rootChecker.isRooted }) return@withLock null
+            ensureActive()
+            if (nativeOpenDiag() < 0) return@withLock null
+            try {
+                ensureActive()
+                // Empty for an idle device, null on close or error.
+                nativeReadDiag()
+            } finally {
+                close()
+            }
         }
+    }
 
     /** Whether a DIAG session is currently open. */
     val isOpen: Boolean
         get() = libraryLoaded && nativeIsOpen()
-
-    /**
-     * Opens the Qualcomm DIAG device and switches to memory logging mode.
-     *
-     * @return true if the device was opened successfully, false otherwise
-     */
-    fun open(): Boolean {
-        if (!libraryLoaded) {
-            Log.w(TAG, "open: native library not loaded")
-            return false
-        }
-        if (!rootChecker.isRooted) {
-            Log.w(TAG, "open: device is not rooted")
-            return false
-        }
-
-        val fd = nativeOpenDiag()
-        if (fd < 0) {
-            Log.e(TAG, "open: nativeOpenDiag failed with code $fd")
-            return false
-        }
-        Log.i(TAG, "open: DIAG device opened (fd=$fd)")
-        return true
-    }
 
     /**
      * Closes the DIAG device. Safe to call even if not open.
@@ -99,19 +90,6 @@ class DiagBridge @Inject constructor(
             nativeCloseDiag()
             Log.i(TAG, "close: DIAG device closed")
         }
-    }
-
-    /**
-     * Reads raw bytes from the DIAG device.
-     *
-     * Returns the raw device output which must be parsed by [DiagMessageParser]
-     * to extract individual DIAG messages with CRC validation.
-     *
-     * @return raw byte array from /dev/diag, or null if not open or on error
-     */
-    fun read(): ByteArray? {
-        if (!libraryLoaded || !nativeIsOpen()) return null
-        return nativeReadDiag()
     }
 
     /**

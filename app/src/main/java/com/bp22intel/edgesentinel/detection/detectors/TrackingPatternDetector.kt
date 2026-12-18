@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -40,17 +40,23 @@ class TrackingPatternDetector @Inject constructor() : ThreatDetector {
         private const val HISTORY_WINDOW_MS = 60 * 60 * 1000L
     }
 
+    private val timeline = ServingTimeline()
+
     override suspend fun analyze(
         cells: List<CellTower>,
         history: List<CellTower>
     ): DetectionResult? {
-        if (cells.isEmpty() || history.isEmpty()) return null
+        return analyzeTransition(timeline.observe(cells, ServingContext()), history)
+    }
 
+    internal fun analyzeTransition(frame: ServingFrame?, history: List<CellTower>): DetectionResult? {
+        val prior = frame?.previous ?: return null
+        val cells = listOf(frame.current)
         val indicators = mutableMapOf<String, String>()
         var score = 0.0
 
         // Build set of historically known LAC/TAC values
-        val knownLacs = history.map { it.lacTac }.toSet()
+        val knownLacs = history.filter { it.mcc == prior.mcc && it.mnc == prior.mnc }.map { it.lacTac }.toSet()
 
         // Check 1: LAC/TAC values not previously seen
         val currentLacs = cells.map { it.lacTac }.toSet()
@@ -66,7 +72,7 @@ class TrackingPatternDetector @Inject constructor() : ThreatDetector {
 
         // Check 2: Rapid cell reselection (many distinct LACs in short window)
         val now = System.currentTimeMillis()
-        val recentCells = history.filter { now - it.lastSeen < RAPID_CHANGE_WINDOW_MS }
+        val recentCells = frame.intervals.filter { now - it.lastSeen < RAPID_CHANGE_WINDOW_MS }
         val recentLacs = (recentCells.map { it.lacTac } + currentLacs).toSet()
 
         if (recentLacs.size >= RAPID_LAC_CHANGE_THRESHOLD) {
@@ -78,20 +84,15 @@ class TrackingPatternDetector @Inject constructor() : ThreatDetector {
                     "${RAPID_CHANGE_WINDOW_MS / 60000} minutes (threshold: $RAPID_LAC_CHANGE_THRESHOLD)"
         }
 
-        // Check 3: Short cell duration — cells seen very briefly then disappearing
-        val shortLivedCells = cells.filter { cell ->
-            val duration = cell.lastSeen - cell.firstSeen
-            duration in 1..30_000 && cell.timesSeen <= 2
+        // Check 3: Short cell duration - cells seen very briefly then disappearing
+        val duration = frame.current.lastSeen - prior.firstSeen
+        if (duration in 1..30_000L) {
+            score += 0.5
+            indicators["short_duration"] = "Previous serving interval: ${duration}ms"
         }
+        indicators["lacChanges"] = recentCells.zipWithNext().count { (a, b) -> a.lacTac != b.lacTac }.toString()
+        indicators["lineageId"] = "rat:${frame.context.subscriptionId}:${frame.current.lastSeen}"
 
-        if (shortLivedCells.isNotEmpty()) {
-            val contribution = (shortLivedCells.size * 0.5).coerceAtMost(1.0)
-            score += contribution
-            indicators["short_duration"] =
-                "${shortLivedCells.size} cell(s) with very short observation duration (<30s)"
-        }
-
-        // Check 4: LAC change pattern — oscillating between LACs
         val recentLacSequence = recentCells
             .sortedBy { it.lastSeen }
             .map { it.lacTac }
@@ -141,13 +142,13 @@ class TrackingPatternDetector @Inject constructor() : ThreatDetector {
     private fun buildSummary(indicators: Map<String, String>): String {
         return when {
             indicators.containsKey("rapid_reselection") && indicators.containsKey("unknown_lac") ->
-                "Rapid cell reselection with unknown LAC values — possible tracking or forced re-registration"
+                "Rapid cell reselection with unknown LAC values - possible tracking or forced re-registration"
             indicators.containsKey("rapid_reselection") ->
-                "Rapid cell reselection detected — abnormal for stationary device"
+                "Rapid cell reselection detected - abnormal for stationary device"
             indicators.containsKey("unknown_lac") ->
                 "Unknown LAC/TAC values detected at current location"
             indicators.containsKey("lac_oscillation") ->
-                "LAC oscillation pattern detected — possible forced re-registration attack"
+                "LAC oscillation pattern detected - possible forced re-registration attack"
             else ->
                 "Tracking pattern indicators detected (${indicators.size} anomalies)"
         }

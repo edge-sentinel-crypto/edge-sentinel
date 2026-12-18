@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -67,7 +67,8 @@ fun AlertEntity.toDomain(): Alert = Alert(
     confidence = Confidence.valueOf(confidence),
     summary = summary,
     detailsJson = detailsJson,
-    cellId = cellId,
+    cellId = cellId?.takeIf { it > 0 },
+    targetKey = targetKey,
     acknowledged = acknowledged
 )
 
@@ -79,7 +80,8 @@ fun Alert.toEntity(): AlertEntity = AlertEntity(
     confidence = confidence.name,
     summary = summary,
     detailsJson = detailsJson,
-    cellId = cellId,
+    cellId = cellId?.takeIf { it > 0 },
+    targetKey = targetKey,
     acknowledged = acknowledged
 )
 
@@ -89,7 +91,7 @@ fun ScanEntity.toDomain(): ScanResult = ScanResult(
     id = id,
     timestamp = timestamp,
     cellCount = cellCount,
-    threatLevel = ThreatLevel.valueOf(threatLevel),
+    threatLevel = ThreatLevel.entries.find { it.name == threatLevel },
     durationMs = durationMs
 )
 
@@ -97,6 +99,6 @@ fun ScanResult.toEntity(): ScanEntity = ScanEntity(
     id = id,
     timestamp = timestamp,
     cellCount = cellCount,
-    threatLevel = threatLevel.name,
+    threatLevel = threatLevel?.name ?: "ERROR",
     durationMs = durationMs
 )

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.ui.network
+
+import com.bp22intel.edgesentinel.detection.network.ProbeStatus
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -85,6 +87,7 @@ fun NetworkIntegrityScreen(
     val snapshot by viewModel.snapshot.collectAsState()
     val history by viewModel.checkHistory.collectAsState()
     val isChecking by viewModel.isChecking.collectAsState()
+    val quiet by com.bp22intel.edgesentinel.service.FieldPolicy.quiet.collectAsState()
     val trustedMitmServices by viewModel.trustedMitmServices.collectAsState()
 
     Scaffold(
@@ -113,6 +116,7 @@ fun NetworkIntegrityScreen(
             contentPadding = PaddingValues(vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (quiet) item { Text("Network-Quiet: probes disabled. Previous results are historical.", color = TextSecondary) }
         // Trust Score
         item {
             TrustScoreCard(snapshot)
@@ -123,7 +127,7 @@ fun NetworkIntegrityScreen(
             Button(
                 onClick = { viewModel.runFullCheck() },
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !isChecking,
+                enabled = !isChecking && !quiet,
                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue)
             ) {
                 if (isChecking) {
@@ -178,8 +182,9 @@ fun NetworkIntegrityScreen(
 
 @Composable
 private fun TrustScoreCard(snapshot: NetworkIntegritySnapshot?) {
-    val score = snapshot?.trustScore ?: 100
+    val score = snapshot?.trustScore ?: 0
     val scoreColor = when {
+        snapshot?.hasCoverage != true -> TextSecondary
         score >= 80 -> StatusClear
         score >= 50 -> StatusSuspicious
         else -> StatusThreat
@@ -202,14 +207,16 @@ private fun TrustScoreCard(snapshot: NetworkIntegritySnapshot?) {
             )
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "$score",
+                text = if (snapshot?.hasCoverage == true) "$score" else "N/A",
                 style = MaterialTheme.typography.displayLarge,
                 fontWeight = FontWeight.Bold,
                 color = scoreColor
             )
             Text(
                 text = when {
-                    score >= 80 -> "Network appears clean"
+                    snapshot == null -> "Not checked"
+                    !snapshot.hasCoverage -> "Incomplete probe coverage"
+                    snapshot.isClean -> "Checks passed"
                     score >= 50 -> "Potential issues detected"
                     else -> "Active threats detected"
                 },
@@ -294,7 +301,7 @@ private fun DnsStatusCard(snapshot: NetworkIntegritySnapshot?) {
                     color = TextSecondary
                 )
             } else {
-                StatusIcon(dns.overallClean)
+                StatusIcon(dns.status)
                 StatusRow("Last Check", formatTimestamp(dns.timestamp))
                 StatusRow("Domains Checked", "${dns.domainResults.size}")
                 if (dns.hijackedDomains.isNotEmpty()) {
@@ -305,7 +312,7 @@ private fun DnsStatusCard(snapshot: NetworkIntegritySnapshot?) {
                     )
                 }
                 if (dns.nxdomainHijacked) {
-                    StatusRow("NXDOMAIN", "Hijacked — failed lookups redirected", StatusSuspicious)
+                    StatusRow("NXDOMAIN", "Hijacked - failed lookups redirected", StatusSuspicious)
                 }
             }
         }
@@ -343,9 +350,10 @@ private fun TlsStatusCard(
                 val untrustedMitm = tls.mitmEndpoints.filter { it !in trustedMitmServices }
                 val trustedMitm = tls.mitmEndpoints.filter { it in trustedMitmServices }
 
-                StatusIcon(untrustedMitm.isEmpty())
+                if (trustedMitm.isNotEmpty() && untrustedMitm.isEmpty()) Text("Acknowledged TLS exceptions; not verified clean")
+                else StatusIcon(tls.status)
                 StatusRow("Last Check", formatTimestamp(tls.timestamp))
-                StatusRow("Endpoints Checked", "${tls.endpointResults.size}")
+                StatusRow("Endpoints assessed", "${tls.endpointResults.count { it.status == ProbeStatus.PASS || it.status == ProbeStatus.SUSPICIOUS }}/${tls.endpointResults.size}")
 
                 // Untrusted MITM endpoints (shown as threats)
                 if (untrustedMitm.isNotEmpty()) {
@@ -492,7 +500,7 @@ private fun CaptivePortalCard(snapshot: NetworkIntegritySnapshot?) {
                     color = TextSecondary
                 )
             } else {
-                StatusIcon(!portal.captivePortalDetected)
+                StatusIcon(portal.status)
                 StatusRow("Last Check", formatTimestamp(portal.timestamp))
                 if (portal.captivePortalDetected) {
                     StatusRow("Portal Detected", "Yes", StatusSuspicious)
@@ -525,7 +533,7 @@ private fun HistoryRow(snapshot: NetworkIntegritySnapshot) {
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = "Score: ${snapshot.trustScore}",
+                text = if (snapshot.hasCoverage) "Score: ${snapshot.trustScore}" else "Coverage incomplete",
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.Medium,
                 color = when {
@@ -547,7 +555,12 @@ private fun HistoryRow(snapshot: NetworkIntegritySnapshot) {
 }
 
 @Composable
-private fun StatusIcon(isClean: Boolean) {
+private fun StatusIcon(status: ProbeStatus) {
+    if (status == ProbeStatus.DISABLED_BY_OPSEC || status == ProbeStatus.INCONCLUSIVE) {
+        Text(if (status == ProbeStatus.INCONCLUSIVE) "Inconclusive" else "Disabled by privacy settings", color = TextSecondary)
+        return
+    }
+    val isClean = status == ProbeStatus.PASS
     Row(verticalAlignment = Alignment.CenterVertically) {
         Icon(
             imageVector = if (isClean) Icons.Default.CheckCircle else Icons.Default.Warning,

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.detection.detectors
+
+import com.bp22intel.edgesentinel.sensor.usableRadio
 
 import com.bp22intel.edgesentinel.domain.model.CellTower
 import com.bp22intel.edgesentinel.domain.model.Confidence
@@ -26,7 +28,7 @@ import kotlin.math.sqrt
  * Research-backed detection signatures derived from:
  *   - FBS-Radar (Li et al., NDSS 2017)
  *   - CellGuard (Arnold et al., RAID 2024)
- *   - Tucker et al. (NDSS 2025) — detection confidence matrix
+ *   - Tucker et al. (NDSS 2025) - detection confidence matrix
  *   - EFF Rayhunter heuristics (2025)
  *
  * Checks performed (all offline, no root required):
@@ -54,7 +56,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
         private const val UNAVAILABLE = Int.MAX_VALUE
 
         // ── Signal thresholds ───────────────────────────────────────────────────
-        /** Hard threshold — signals this strong are always suspicious. */
+        /** Hard threshold - signals this strong are always suspicious. */
         private const val STRONG_SIGNAL_THRESHOLD = -50
         /** Path-loss deviation threshold in dB before flagging. */
         private const val PATH_LOSS_DEVIATION_THRESHOLD_DB = 20.0
@@ -70,7 +72,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
         private const val TAC_MAX_RADIUS_KM = 50.0
 
         // ── Cell ID limits by network type ──────────────────────────────────────
-        /** GSM CID: 16-bit (0–65535). */
+        /** GSM CID: 16-bit (0-65535). */
         private const val GSM_CID_MAX = 65535
         /** WCDMA UTRAN CID: 28-bit. */
         private const val WCDMA_CID_MAX = 268435455 // 2^28 - 1
@@ -92,7 +94,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
          * Japan, Australia, Canada, plus placeholders for common MCCs.
          */
         private val KNOWN_CARRIERS: Map<Int, Set<Int>> = buildMap {
-            // ── United States (MCC 310–316) ─────────────────────────────────
+            // ── United States (MCC 310-316) ─────────────────────────────────
             put(310, setOf(
                 12, 13, 16, 20, 26, 30, 32, 34, 40, 53, 54, 66,
                 70, 80, 90, 100, 110, 120, 150, 160, 170, 180, 190,
@@ -347,9 +349,18 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
         cells: List<CellTower>,
         history: List<CellTower>
     ): DetectionResult? {
+        // The standalone API accepts a previous simultaneous scan, not a long-term count.
+        val previous = history.filter { it.usableRadio() }
+        val sameScan = previous.isNotEmpty() && previous.maxOf { it.lastSeen } - previous.minOf { it.lastSeen } <= 50 &&
+            previous.all { it.timesSeen == 1 && it.radio == cells.firstOrNull()?.radio && it.lacTac == cells.firstOrNull()?.lacTac }
+        return analyzeSnapshot(cells, previous, if (sameScan) previous.distinctBy { it.identity }.size else null)
+    }
+
+    internal fun analyzeSnapshot(raw: List<CellTower>, history: List<CellTower>, previousCount: Int?): DetectionResult? {
+        val cells = raw.filter { it.usableRadio() }.distinctBy { it.identity }
         if (cells.isEmpty()) return null
 
-        val knownCids = history.map { it.cid }.toSet()
+        val knownCids = history.map { it.identity.key }.toSet()
         val indicators = mutableMapOf<String, String>()
 
         // Per-cell indicator flags for correlation scoring
@@ -365,12 +376,12 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
             var missingNeighbors: Boolean = false
         )
 
-        val cellFlags = mutableMapOf<Int, CellFlags>()
+        val cellFlags = mutableMapOf<com.bp22intel.edgesentinel.domain.model.TowerIdentity, CellFlags>()
         var baseScore = 0.0
 
         for (cell in cells) {
             val flags = CellFlags()
-            cellFlags[cell.cid] = flags
+            cellFlags[cell.identity] = flags
 
             // ── Check 1: Signal Strength / Path-Loss Anomaly ────────────────
             val signalResult = checkSignalStrength(cell, history)
@@ -387,7 +398,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
             // An unseen CID alone is normal (every handover to a new cell).
             // Only flag here; it scores after the loop when a second
             // indicator fires on the SAME cell.
-            if (cell.cid !in knownCids && history.isNotEmpty()) {
+            if (cell.identity.key !in knownCids && history.isNotEmpty()) {
                 flags.unknownCid = true
             }
 
@@ -425,20 +436,10 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
         }
 
         // ── Check 4: Missing Neighbor Cells ─────────────────────────────────
-        if (cells.size == 1 && history.isNotEmpty()) {
-            val avgHistoricalNeighbors = history.groupBy { it.lacTac }
-                .values
-                .map { it.size }
-                .average()
-
-            if (avgHistoricalNeighbors > 2.0) {
-                baseScore += 1.0
-                // N6: the single visible cell is the one missing its neighbours.
-                cellFlags[cells.first().cid]?.missingNeighbors = true
-                indicators["missing_neighbors"] =
-                    "Only 1 cell visible; historical average is %.1f per LAC/TAC"
-                        .format(avgHistoricalNeighbors)
-            }
+        if (cells.size == 1 && previousCount != null && previousCount > 2) {
+            baseScore += 1.0
+            cellFlags[cells.single().identity]?.missingNeighbors = true
+            indicators["missing_neighbors"] = "Only 1 cell visible; comparable scans had $previousCount"
         }
 
         // ── Check 8: PCI Reuse Distance Anomaly ─────────────────────────────
@@ -447,15 +448,16 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
             baseScore += result.first
             indicators[result.second] = result.third
             // N6: mark only the cell that reuses the PCI (key pci_reuse_<cid>_<other>).
-            result.second.removePrefix("pci_reuse_").substringBefore('_').toIntOrNull()
-                ?.let { cellFlags[it]?.pciReuse = true }
+            result.second.removePrefix("pci_reuse_").substringBefore('_').toLongOrNull()
+                ?.let { cid -> cellFlags.entries.singleOrNull { it.key.cid == cid }?.value?.pciReuse = true }
         }
 
         // ── Check 2 (deferred): unseen CID scores only with a second
         //    per-cell indicator (strong signal, carrier, band, TAC, format,
-        //    PCI reuse, or missing neighbours — N6). PCI and neighbour checks
+        //    PCI reuse, or missing neighbours - N6). PCI and neighbour checks
         //    therefore run BEFORE this loop.
-        for ((cid, flags) in cellFlags) {
+        for ((identity, flags) in cellFlags) {
+            val cid = identity.cid
             if (!flags.unknownCid) continue
             val hasSecondIndicator = flags.strongSignal || flags.pathLossAnomaly ||
                 flags.badCarrier || flags.badBand || flags.badTac || flags.badCidFormat ||
@@ -479,7 +481,8 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
         // ════════════════════════════════════════════════════════════════════
 
         var correlationBonus = 0.0
-        for ((cid, flags) in cellFlags) {
+        for ((identity, flags) in cellFlags) {
+            val cid = identity.cid
             val flagCount = listOf(
                 flags.strongSignal,
                 flags.unknownCid,
@@ -495,7 +498,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
                 // Three or more indicators on one cell = very high confidence
                 correlationBonus += 2.0
                 indicators["correlated_indicators_$cid"] =
-                    "$flagCount independent anomalies on Cell ID $cid — " +
+                    "$flagCount independent anomalies on Cell ID $cid - " +
                     "high confidence fake BTS"
             } else if (flagCount == 2) {
                 // Two indicators = notable correlation bonus
@@ -525,6 +528,11 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
             else -> Confidence.LOW
         }
 
+        val suspects = cells.filter { cell -> indicators.keys.any { it.endsWith("_${cell.cid}") } }
+        suspects.singleOrNull()?.let { cell ->
+            indicators.putAll(mapOf("cid" to cell.cid.toString(), "mcc" to cell.mcc.toString(),
+                "mnc" to cell.mnc.toString(), "lac" to cell.lacTac.toString(), "radio" to cell.radio))
+        }
         return DetectionResult(
             threatType = type,
             score = totalScore,
@@ -568,7 +576,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
         if (cell.latitude != null && cell.longitude != null) {
             // Find historical sightings of this same CID with location data
             val historicalSightings = history.filter {
-                it.cid == cell.cid && it.latitude != null && it.longitude != null
+                it.identity == cell.identity && it.latitude != null && it.longitude != null
             }
 
             if (historicalSightings.isNotEmpty()) {
@@ -675,7 +683,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
 
         if (allowedBands != null && band !in allowedBands) {
             return Triple(
-                2.0,  // High weight — very reliable indicator
+                2.0,  // High weight - very reliable indicator
                 "wrong_band_${cell.cid}",
                 "Cell claims MCC/MNC ${cell.mcc}/${cell.mnc} but broadcasts " +
                 "on Band $band (EARFCN ${cell.earfcn}); carrier only uses " +
@@ -703,7 +711,8 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
 
         // Build a map of TAC → geographic centroid from history
         val tacLocations = history
-            .filter { it.latitude != null && it.longitude != null }
+            .filter { it.latitude != null && it.longitude != null && it.radio == cell.radio &&
+                it.mcc == cell.mcc && it.mnc == cell.mnc }
             .groupBy { it.lacTac }
 
         if (tacLocations.isEmpty()) return null
@@ -713,7 +722,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
         val historicalForTac = tacLocations[thisLacTac]
 
         if (historicalForTac != null) {
-            // TAC is known — verify it's within expected geography
+            // TAC is known - verify it's within expected geography
             val centroidLat = historicalForTac.mapNotNull { it.latitude }.average()
             val centroidLon = historicalForTac.mapNotNull { it.longitude }.average()
             val distFromCentroid = haversineKm(
@@ -730,7 +739,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
                 )
             }
         } else {
-            // TAC never seen before — check if OTHER TACs are expected here
+            // TAC never seen before - check if OTHER TACs are expected here
             // Find TACs that have been seen near our current position
             val nearbyTacs = tacLocations.filter { (_, towers) ->
                 val lat = towers.mapNotNull { it.latitude }.average()
@@ -756,8 +765,8 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
      * Check 7: Cell ID format validation per network type.
      *
      * Real Cell IDs follow specific bit-width constraints:
-     *   - GSM:  16-bit CID (0–65535)
-     *   - WCDMA: 28-bit UTRAN CID (0–268435455)
+     *   - GSM:  16-bit CID (0-65535)
+     *   - WCDMA: 28-bit UTRAN CID (0-268435455)
      *   - LTE:  28-bit ECI = eNB_ID (20 bits) + sector (8 bits)
      *   - NR:   36-bit NCI (model stores as Int, so check Int range)
      *
@@ -812,12 +821,12 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
                             0.3,
                             "unusual_sector_lte_${cell.cid}",
                             "LTE sector ID $sectorId (eNB $enbId) is unusually " +
-                            "high — most sites use sectors 0-5"
+                            "high - most sites use sectors 0-5"
                         )
                     } else null
                 }
             }
-            // NR CIDs are 36-bit but stored as Int — we can't fully validate
+            // NR CIDs are 36-bit but stored as Int - we can't fully validate
             // the upper range, but we can still catch zero/negative
             NetworkType.NR -> null
             else -> null
@@ -851,7 +860,8 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
 
             // Find all history cells with the same PCI but different CID
             val samePciDifferentCid = historyWithPci.filter {
-                it.pci == cell.pci && it.cid != cell.cid
+                it.pci == cell.pci && it.cid != cell.cid && it.mcc == cell.mcc && it.mnc == cell.mnc &&
+                    it.radio == cell.radio && it.earfcn == cell.earfcn
             }
 
             for (other in samePciDifferentCid) {
@@ -961,25 +971,25 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
 
         return when {
             hasCorrelation ->
-                "Multiple correlated fake BTS indicators detected — " +
+                "Multiple correlated fake BTS indicators detected - " +
                 "high confidence IMSI catcher ($count anomalies, score %.1f)".format(score)
             hasWrongBand ->
-                "Tower broadcasting on wrong frequency band for claimed carrier — " +
+                "Tower broadcasting on wrong frequency band for claimed carrier - " +
                 "likely fake base station"
             hasStrongSignal && hasUnknownCid ->
-                "Unknown tower with abnormally strong signal — " +
+                "Unknown tower with abnormally strong signal - " +
                 "possible nearby IMSI catcher"
             hasPciReuse ->
-                "Physical Cell ID collision at close range — " +
+                "Physical Cell ID collision at close range - " +
                 "possible cell identity spoofing"
             hasPathLoss ->
-                "Signal strength inconsistent with expected path loss — " +
+                "Signal strength inconsistent with expected path loss - " +
                 "possible nearby fake transmitter"
             hasTacAnomaly && hasUnknownCid ->
-                "Unknown tower with geographic TAC anomaly — " +
+                "Unknown tower with geographic TAC anomaly - " +
                 "tower identity doesn't match location"
             hasStrongSignal ->
-                "Abnormally strong cell signal detected — " +
+                "Abnormally strong cell signal detected - " +
                 "possible nearby IMSI catcher"
             hasUnknownCid ->
                 "Unknown cell tower not in observation history"
@@ -988,7 +998,7 @@ class FakeBtsDetector @Inject constructor() : ThreatDetector {
             hasBadCarrier ->
                 "Unusual carrier identity detected"
             hasTacAnomaly ->
-                "Tracking area anomaly — TAC doesn't match geographic expectations"
+                "Tracking area anomaly - TAC doesn't match geographic expectations"
             else ->
                 "Potential fake base station indicators detected " +
                 "($count anomalies, score %.1f)".format(score)

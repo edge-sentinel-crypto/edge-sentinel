@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -12,7 +12,7 @@ package com.bp22intel.edgesentinel.domain.model
 
 data class CellTower(
     val id: Long,
-    val cid: Int,
+    val cid: Long,
     val lacTac: Int,
     val mcc: Int,
     val mnc: Int,
@@ -28,4 +28,7 @@ data class CellTower(
     /** Physical Cell ID (LTE: 0..503, NR: 0..1007) or PSC (WCDMA: 0..511). [Int.MAX_VALUE] = unavailable. */
     val pci: Int = Int.MAX_VALUE,
     val isRegistered: Boolean = false
-)
+) {
+    val radio get() = normalizeRadio(networkType.name)
+    val identity get() = TowerIdentity(radio, mcc, mnc, lacTac, cid)
+}

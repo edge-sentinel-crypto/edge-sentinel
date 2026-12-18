@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -39,7 +39,7 @@ data class TowerObservation(
  * has been seen 5+ times at that location, it's considered a known fixture
  * and the [FalsePositiveFilter] can use that to reduce alert severity.
  *
- * No new data collection — this piggybacks entirely on existing cell history.
+ * No new data collection - this piggybacks entirely on existing cell history.
  */
 @Singleton
 class LocationProfile @Inject constructor(
@@ -47,7 +47,7 @@ class LocationProfile @Inject constructor(
 ) {
 
     companion object {
-        /** Cluster radius in metres — towers within this distance are "at this location". */
+        /** Cluster radius in metres - towers within this distance are "at this location". */
         private const val CLUSTER_RADIUS_METERS = 200.0
 
         /** Minimum observations for a tower to be considered "familiar". */
@@ -63,25 +63,20 @@ class LocationProfile @Inject constructor(
      * @return A [TowerObservation] with the count, or `null` if the tower
      *         has never been seen or has no location data.
      */
-    suspend fun getTowerObservationCount(cellId: Long, lat: Double, lon: Double): TowerObservation? {
-        // CellDao uses Int CID — safe cast since cell IDs fit in Int range.
-        val entity = cellDao.getByCid(cellId.toInt()) ?: return null
+    suspend fun getTowerObservationCount(identity: com.bp22intel.edgesentinel.domain.model.TowerIdentity, lat: Double, lon: Double): TowerObservation? {
+        val entity = with(identity) { cellDao.findByIdentity(mcc, mnc, area, cid, networkType) } ?: return null
 
-        // If the stored tower has no location, we can still return the count
-        // (the tower was seen, just without GPS). Location check is best-effort.
-        val towerLat = entity.latitude
-        val towerLon = entity.longitude
-
-        if (towerLat != null && towerLon != null) {
-            val distance = haversineMeters(lat, lon, towerLat, towerLon)
-            if (distance > CLUSTER_RADIUS_METERS) return null
-        }
-
-        return TowerObservation(cellId = cellId, count = entity.timesSeen)
+        // A sighting count without a colocated fix cannot establish familiarity.
+        val towerLat = entity.latitude ?: return null
+        val towerLon = entity.longitude ?: return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0 || towerLat !in -90.0..90.0 ||
+            towerLon !in -180.0..180.0 || haversineMeters(lat, lon, towerLat, towerLon) > CLUSTER_RADIUS_METERS
+        ) return null
+        return TowerObservation(cellId = identity.cid, count = entity.timesSeen)
     }
 
     /**
-     * Get all "familiar" tower CIDs near a given location — towers seen
+     * Get all "familiar" tower CIDs near a given location - towers seen
      * [FAMILIAR_THRESHOLD]+ times within the cluster radius.
      *
      * The cell table is typically small (hundreds of rows) so a full scan

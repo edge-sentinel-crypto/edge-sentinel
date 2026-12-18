@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -18,16 +18,17 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "known_towers",
     indices = [
-        Index(name = "index_known_towers_mcc_mnc_lac_cid", value = ["mcc", "mnc", "lac", "cid"], unique = true),
-        Index(name = "index_known_towers_mcc_updated", value = ["mcc", "updated"])
+        Index(name = "index_known_towers_identity", value = ["mcc", "generationId", "mnc", "lac", "cid", "radio"], unique = true),
+        Index(value = ["generationId"])
     ]
 )
 data class KnownTowerEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val generationId: Long = 0,
     @ColumnInfo(name = "mcc") val mcc: Int,           // Mobile Country Code
     @ColumnInfo(name = "mnc") val mnc: Int,           // Mobile Network Code
     @ColumnInfo(name = "lac") val lac: Int,            // Location Area Code
-    @ColumnInfo(name = "cid") val cid: Int,            // Cell ID
+    @ColumnInfo(name = "cid") val cid: Long,            // Cell ID
     @ColumnInfo(name = "latitude") val latitude: Double,
     @ColumnInfo(name = "longitude") val longitude: Double,
     @ColumnInfo(name = "range") val range: Int,        // estimated range in meters
@@ -46,11 +47,11 @@ data class KnownTowerEntity(
      * added fake tower will have few samples and low trust.
      */
     val trustScore: Float get() = when {
-        samples >= 100 -> 1.0f    // High confidence — many observers
+        samples >= 100 -> 1.0f    // High confidence - many observers
         samples >= 50  -> 0.85f
         samples >= 20  -> 0.7f
-        samples >= 10  -> 0.5f    // Moderate — enough to be plausible
-        samples >= 5   -> 0.3f    // Low — could be legitimate or planted
+        samples >= 10  -> 0.5f    // Moderate - enough to be plausible
+        samples >= 5   -> 0.3f    // Low - could be legitimate or planted
         else           -> 0.1f    // Minimal trust
     }
 }

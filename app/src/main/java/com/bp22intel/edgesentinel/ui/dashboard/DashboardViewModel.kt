@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,10 @@
  */
 
 package com.bp22intel.edgesentinel.ui.dashboard
+
+import com.bp22intel.edgesentinel.service.*
+import com.bp22intel.edgesentinel.data.local.toDomain
+import com.bp22intel.edgesentinel.fusion.asFusionEvent
 
 import android.content.Context
 import androidx.lifecycle.ViewModel
@@ -42,11 +46,10 @@ import javax.inject.Inject
 
 @HiltViewModel
 class DashboardViewModel @Inject constructor(
-    private val alertRepository: AlertRepository,
-    private val cellRepository: CellRepository,
-    private val scanRepository: ScanRepository,
-    private val demoDataGenerator: DemoDataGenerator,
-    private val cellInfoCollector: CellInfoCollector,
+    private val alertDao: com.bp22intel.edgesentinel.data.local.dao.AlertDao,
+    private val runner: ScanRunner,
+    private val policy: MonitoringPolicy,
+    val live: LiveStatus,
     private val sensorFusionEngine: SensorFusionEngine,
     private val overallThreatDashboard: OverallThreatDashboard,
     private val threatAnalyst: com.bp22intel.edgesentinel.analysis.ThreatAnalyst,
@@ -54,7 +57,6 @@ class DashboardViewModel @Inject constructor(
     val alertExporter: AlertExporter
 ) : ViewModel() {
 
-    val currentThreatLevel: StateFlow<ThreatLevel> = MonitoringService.threatLevel
 
     val fusedAssessment: StateFlow<FusedThreatAssessment> = sensorFusionEngine.currentAssessment
 
@@ -66,11 +68,10 @@ class DashboardViewModel @Inject constructor(
             overallThreatDashboard.computePosture(FusedThreatAssessment.clear())
         )
 
-    private val _currentCell = MutableStateFlow<CellTower?>(null)
-    val currentCell: StateFlow<CellTower?> = _currentCell.asStateFlow()
-
-    val recentAlerts: StateFlow<List<Alert>> = alertRepository.getRecentAlerts(20)
-        .map { alerts -> alerts.filter { !it.acknowledged }.take(10) }
+    val currentCell: StateFlow<CellTower?> = live.serving
+    val message = policy.message
+    val recentAlerts: StateFlow<List<Alert>> = com.bp22intel.edgesentinel.data.WipeInProgress.guard(alertDao.openAlerts(10))
+        .map { list -> list.map { it.toDomain() } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val isMonitoring: StateFlow<Boolean> = MonitoringService.isRunning
@@ -78,33 +79,33 @@ class DashboardViewModel @Inject constructor(
     private val _monitoringStartTime = MutableStateFlow(0L)
     val monitoringStartTime: StateFlow<Long> = _monitoringStartTime.asStateFlow()
 
-    private val _isDemoMode = MutableStateFlow(false)
-    val isDemoMode: StateFlow<Boolean> = _isDemoMode.asStateFlow()
-
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     /** Current motion state from accelerometer-based motion detector. */
     val motionState: StateFlow<MotionState> = motionDetector.motionState
 
-    /** AI situation brief — real analysis from ThreatAnalyst engine */
+    /** AI situation brief - real analysis from ThreatAnalyst engine */
     val situationBrief: StateFlow<com.bp22intel.edgesentinel.analysis.SituationBrief> =
         kotlinx.coroutines.flow.combine(
             recentAlerts,
-            _currentCell,
+            currentCell,
+            live.status,
             motionDetector.motionState,
             com.bp22intel.edgesentinel.mesh.CooperativeLocalizationManager.globalTrilaterations
-        ) { alerts, cell, motion, coopTrilaterations ->
+        ) { alerts, cell, status, motion, coopTrilaterations ->
             val brief = threatAnalyst.analyzeSituation(
                 alerts = alerts,
                 cellInfo = cell,
                 isMoving = motion == MotionState.WALKING || motion == MotionState.DRIVING
             )
+            if (alerts.isEmpty() || brief.allClear) return@combine brief.copy(allClear = false,
+                summary = "${status.status}: ${status.coverageSummary}. ${status.activeAlertCount} open alerts.")
             // Inject cooperative localization context if available
             val locatedTrilaterations = coopTrilaterations.filter { it.hasEstimate }
             if (locatedTrilaterations.isNotEmpty()) {
                 val coopText = locatedTrilaterations.joinToString(" ") { trilat ->
-                    "Tower CID ${trilat.cellId} has been cooperatively located by " +
+                    "Tower CID ${trilat.cellId} has an uncalibrated location estimate from " +
                     "${trilat.participatingDevices} Edge Sentinel devices. " +
                     "Estimated accuracy: ${trilat.accuracyLabel}."
                 }
@@ -118,7 +119,7 @@ class DashboardViewModel @Inject constructor(
                 overallRisk = com.bp22intel.edgesentinel.analysis.RiskLevel.LOW,
                 topConcerns = emptyList(),
                 recommendations = emptyList(),
-                allClear = true
+                allClear = false
             )
         )
 
@@ -134,110 +135,18 @@ class DashboardViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            cellRepository.getAllCells().collect { cells ->
-                if (cells.isNotEmpty()) {
-                    _currentCell.value = cells.maxByOrNull { it.lastSeen }
-                }
-            }
-        }
-
-        // Try to get current cell info on launch
-        viewModelScope.launch {
-            try {
-                val cells = cellInfoCollector.getCurrentCellInfo()
-                if (cells.isNotEmpty()) {
-                    _currentCell.value = cells.first()
-                }
-            } catch (_: Exception) {
-                // Permission may not be granted yet
-            }
-        }
-
-        // Hydrate fusion engine from existing alerts on startup (one-shot).
-        // This ensures fusion reflects historical alerts, not just new ones.
-        viewModelScope.launch {
-            try {
-                val alerts = alertRepository.getRecentAlerts(50).first()
-                if (alerts.isNotEmpty()) {
-                    val detections = alerts.map { alert ->
-                        val category = when (alert.threatType) {
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.FAKE_BTS,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.NETWORK_DOWNGRADE,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.SILENT_SMS,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.CIPHER_ANOMALY,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.SIGNAL_ANOMALY,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.NR_ANOMALY,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.REGISTRATION_FAILURE,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.TEMPORAL_ANOMALY,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.KNOWN_TOWER_ANOMALY,
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.COMPOUND_PATTERN ->
-                                com.bp22intel.edgesentinel.domain.model.SensorCategory.CELLULAR
-                            com.bp22intel.edgesentinel.domain.model.ThreatType.TRACKING_PATTERN ->
-                                com.bp22intel.edgesentinel.domain.model.SensorCategory.BLUETOOTH
-                        }
-                        com.bp22intel.edgesentinel.fusion.ActiveDetection(
-                            sensorCategory = category,
-                            detectionType = alert.threatType.name,
-                            description = alert.summary,
-                            score = when (alert.severity) {
-                                com.bp22intel.edgesentinel.domain.model.ThreatLevel.THREAT -> 0.9
-                                com.bp22intel.edgesentinel.domain.model.ThreatLevel.SUSPICIOUS -> 0.5
-                                com.bp22intel.edgesentinel.domain.model.ThreatLevel.CLEAR -> 0.1
-                            },
-                            timestamp = alert.timestamp
-                        )
-                    }
-                    sensorFusionEngine.ingestDetections(detections)
-                }
-            } catch (_: Exception) { /* non-critical */ }
+            recentAlerts.collect { alerts -> sensorFusionEngine.ingestDetections(alerts.map { it.asFusionEvent() }) }
         }
     }
 
-    fun toggleMonitoring(context: Context) {
-        if (isMonitoring.value) {
-            MonitoringService.stop(context)
-        } else {
-            _monitoringStartTime.value = System.currentTimeMillis()
-            // D1: an explicit start clears the post-wipe auto-start block.
-            MonitoringService.clearAutoStartSuppression(context)
-            com.bp22intel.edgesentinel.service.ScanWorker.enqueue(context)
-            MonitoringService.start(context)
-        }
-    }
+    fun toggleMonitoring() { policy.set(!isMonitoring.value) }
 
     fun forceScan() {
+        if (_isRefreshing.value) return
+        _isRefreshing.value = true
         viewModelScope.launch {
-            _isRefreshing.value = true
-            try {
-                val cells = cellInfoCollector.getCurrentCellInfo()
-                if (cells.isNotEmpty()) {
-                    _currentCell.value = cells.first()
-                    for (cell in cells) {
-                        cellRepository.insertOrUpdateCell(cell)
-                    }
-                }
-            } catch (_: Exception) {
-                // Permission may not be granted yet
-            } finally {
-                _isRefreshing.value = false
-            }
-        }
-    }
-
-    fun loadDemoData() {
-        viewModelScope.launch {
-            _isDemoMode.value = true
-
-            val demoCells = demoDataGenerator.generateDemoCells()
-            for (cell in demoCells) {
-                cellRepository.insertOrUpdateCell(cell)
-            }
-            _currentCell.value = demoCells.firstOrNull()
-
-            val demoAlerts = demoDataGenerator.generateDemoAlerts()
-            for (alert in demoAlerts) {
-                alertRepository.insertAlert(alert)
-            }
+            try { runner.run(manual = true) }
+            finally { _isRefreshing.value = false }
         }
     }
 }

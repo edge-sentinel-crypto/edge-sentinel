@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -31,7 +31,7 @@ import javax.net.ssl.HttpsURLConnection
  * PRIVACY NOTE: This checker connects ONLY to well-known public HTTPS endpoints
  * (Google, Cloudflare, etc.) to validate their TLS certificates. NO user data,
  * device identifiers, or telemetry is transmitted. The connections are HTTPS GETs
- * that only inspect the server certificate — response bodies are discarded.
+ * that only inspect the server certificate - response bodies are discarded.
  *
  * Detects:
  * - MITM proxies presenting substitute certificates
@@ -71,16 +71,18 @@ class TlsIntegrityChecker @Inject constructor(
     /**
      * Runs TLS integrity checks against all probe endpoints.
      */
-    suspend fun runFullCheck(): TlsIntegrityResult = withContext(Dispatchers.IO) {
+    suspend fun runFullCheck(route: ProbeRoute? = NetworkProbePolicy.capture(context)): TlsIntegrityResult = withContext(Dispatchers.IO) {
+        if (route?.valid() != true) return@withContext TlsIntegrityResult(endpointResults = emptyList(), overallClean = false, status = NetworkProbePolicy.unavailable)
         val results = PROBE_ENDPOINTS.map { probe ->
-            async { checkEndpoint(probe) }
+            async { checkEndpoint(probe, route) }
         }.awaitAll()
 
+        if (!route.valid()) return@withContext TlsIntegrityResult(endpointResults = emptyList(), overallClean = false, status = NetworkProbePolicy.unavailable)
         val mitmEndpoints = results.filter { it.mitmDetected }.map { it.hostname }
 
         TlsIntegrityResult(
             endpointResults = results,
-            overallClean = mitmEndpoints.isEmpty(),
+            overallClean = results.isNotEmpty() && results.all { it.status == ProbeStatus.PASS },
             mitmEndpoints = mitmEndpoints
         )
     }
@@ -88,18 +90,22 @@ class TlsIntegrityChecker @Inject constructor(
     /**
      * Checks a single endpoint's TLS certificate chain for MITM indicators.
      */
-    suspend fun checkEndpoint(probe: EndpointProbe): TlsCheckResult =
+    suspend fun checkEndpoint(probe: EndpointProbe, route: ProbeRoute? = NetworkProbePolicy.capture(context)): TlsCheckResult =
         withContext(Dispatchers.IO) {
             try {
+                if (route?.valid() != true) return@withContext TlsCheckResult(probe.hostname,
+                    certificateChainValid = false, mitmDetected = false, status = NetworkProbePolicy.unavailable)
                 val url = URL("https://${probe.hostname}")
-                val connection = url.openConnection() as HttpsURLConnection
+                val connection = route.network.openConnection(url) as HttpsURLConnection
                 connection.connectTimeout = CONNECT_TIMEOUT_MS
                 connection.readTimeout = READ_TIMEOUT_MS
                 connection.requestMethod = "HEAD"
                 connection.instanceFollowRedirects = false
 
                 try {
+                    route.requireActive()
                     connection.connect()
+                    route.requireActive()
 
                     val certs = connection.serverCertificates
                     if (certs.isEmpty()) {
@@ -139,17 +145,18 @@ class TlsIntegrityChecker @Inject constructor(
 
                     // MITM detected if issuer does not match expected CAs AND the stored TOFU
                     // fingerprint does not match (matching stored fingerprint confirms no change)
-                    val mitmDetected = !issuerMatchesExpected && fingerprintMatches != true
+                    val ambiguous = !issuerMatchesExpected && fingerprintMatches != true
 
                     // Only persist TOFU fingerprint when validation succeeds with no MITM detected
-                    if (!mitmDetected) {
+                    if (!ambiguous) {
                         storeFingerprint(probe.hostname, fingerprint)
                     }
 
                     TlsCheckResult(
                         hostname = probe.hostname,
-                        certificateChainValid = !mitmDetected,
-                        mitmDetected = mitmDetected,
+                        certificateChainValid = true,
+                        mitmDetected = false,
+                        error = if (ambiguous) "Unrecognized issuer, interception not established" else null,
                         presentedIssuer = issuerDN,
                         expectedIssuer = probe.expectedIssuerKeywords.joinToString(" / "),
                         certificateFingerprint = fingerprint,
@@ -162,8 +169,9 @@ class TlsIntegrityChecker @Inject constructor(
                 TlsCheckResult(
                     hostname = probe.hostname,
                     certificateChainValid = false,
-                    mitmDetected = false,
-                    error = "Connection failed: ${e.message}"
+                    mitmDetected = e is javax.net.ssl.SSLPeerUnverifiedException ||
+                        generateSequence<Throwable>(e) { it.cause }.take(10).any { it is java.security.cert.CertificateException },
+                    error = "TLS check failed: ${e.message}"
                 )
             }
         }

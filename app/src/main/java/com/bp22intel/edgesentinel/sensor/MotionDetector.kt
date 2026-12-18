@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -80,26 +80,31 @@ class MotionDetector @Inject constructor(
     // Counter for sustained driving-level variance
     private var drivingSustainedCount = 0
 
+    @Volatile var coverage = SensorCoverageState(SensorSource.MOTION, Coverage.DISABLED)
+        private set
     private var isListening = false
 
     /**
      * Start listening to accelerometer events.
-     * Safe to call multiple times — duplicate registrations are ignored.
+     * Safe to call multiple times - duplicate registrations are ignored.
      */
     fun start() {
-        if (isListening || accelerometer == null) return
-        sensorManager.registerListener(
+        if (isListening) return
+        coverage = SensorCoverageState(SensorSource.MOTION, Coverage.UNAVAILABLE)
+        if (accelerometer == null) return
+        isListening = sensorManager.registerListener(
             this,
             accelerometer,
             SensorManager.SENSOR_DELAY_NORMAL
         )
-        isListening = true
+        if (!isListening) _motionState.value = MotionState.UNKNOWN
     }
 
     /**
      * Stop listening. Resets state to UNKNOWN.
      */
     fun stop() {
+        coverage = SensorCoverageState(SensorSource.MOTION, Coverage.DISABLED)
         if (!isListening) return
         sensorManager.unregisterListener(this)
         isListening = false
@@ -109,6 +114,14 @@ class MotionDetector @Inject constructor(
     // ---- SensorEventListener ------------------------------------------------
 
     override fun onSensorChanged(event: SensorEvent) {
+        if (!isListening) return
+        val stamp = event.timestamp / 1_000_000L
+        val age = android.os.SystemClock.elapsedRealtime() - stamp
+        if (age !in 0..5000) return
+        if (stamp - (coverage.receivedElapsedMs ?: Long.MIN_VALUE) >= 1000 || coverage.state != Coverage.ACTIVE) {
+            coverage = SensorCoverageState(SensorSource.MOTION, Coverage.ACTIVE,
+                capturedAtMs = System.currentTimeMillis() - age, receivedElapsedMs = stamp)
+        }
         if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
 
         val x = event.values[0]

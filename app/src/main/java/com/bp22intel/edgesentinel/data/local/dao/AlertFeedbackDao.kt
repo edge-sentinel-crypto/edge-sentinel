@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -13,21 +13,32 @@ package com.bp22intel.edgesentinel.data.local.dao
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
+import androidx.room.Transaction
 import com.bp22intel.edgesentinel.data.local.entity.AlertFeedbackEntity
 
 @Dao
 interface AlertFeedbackDao {
 
     @Insert
-    suspend fun insertFeedback(feedback: AlertFeedbackEntity): Long
+    suspend fun insertSnapshot(feedback: AlertFeedbackEntity): Long
+
+    @Query("SELECT EXISTS(SELECT 1 FROM alerts WHERE id=:id)")
+    suspend fun hasAlert(id: Long): Boolean
+
+    @Transaction
+    suspend fun insertFeedback(feedback: AlertFeedbackEntity): Long {
+        // A stale details screen must not repopulate snapshots after a trip wipe.
+        if (!hasAlert(feedback.alertId)) return -1
+        return insertSnapshot(feedback)
+    }
 
     /** All feedback for a specific cell tower (identified by MCC/MNC/LAC/CID). */
     @Query("""
         SELECT * FROM alert_feedback
-        WHERE mcc = :mcc AND mnc = :mnc AND lac = :lac AND cell_id = :cid
+        WHERE target_key = :targetKey
         ORDER BY timestamp DESC
     """)
-    suspend fun getFeedbackForTower(mcc: Int, mnc: Int, lac: Int, cid: Long): List<AlertFeedbackEntity>
+    suspend fun getFeedbackForTower(targetKey: String): List<AlertFeedbackEntity>
 
     /** All feedback for a specific WiFi BSSID. */
     @Query("SELECT * FROM alert_feedback WHERE bssid = :bssid ORDER BY timestamp DESC")
@@ -36,16 +47,16 @@ interface AlertFeedbackDao {
     /** Count of FALSE_POSITIVE reports for a given threat type + cell tower. */
     @Query("""
         SELECT COUNT(*) FROM alert_feedback
-        WHERE threat_type = :threatType AND cell_id = :cellId AND feedback = 'FALSE_POSITIVE'
+        WHERE threat_type = :threatType AND target_key = :targetKey AND feedback = 'FALSE_POSITIVE'
     """)
-    suspend fun getFalsePositiveCount(threatType: String, cellId: Long): Int
+    suspend fun getFalsePositiveCount(threatType: String, targetKey: String): Int
 
     /** Count of CONFIRMED_THREAT reports for a given threat type + cell tower. */
     @Query("""
         SELECT COUNT(*) FROM alert_feedback
-        WHERE threat_type = :threatType AND cell_id = :cellId AND feedback = 'CONFIRMED_THREAT'
+        WHERE threat_type = :threatType AND target_key = :targetKey AND feedback = 'CONFIRMED_THREAT'
     """)
-    suspend fun getConfirmedThreatCount(threatType: String, cellId: Long): Int
+    suspend fun getConfirmedThreatCount(threatType: String, targetKey: String): Int
 
     /** Count of FALSE_POSITIVE reports for a given threat type + BSSID. */
     @Query("""
@@ -72,9 +83,9 @@ interface AlertFeedbackDao {
     /** Check if a cell tower has been marked as a KNOWN_DEVICE (booster, femtocell, etc.). */
     @Query("""
         SELECT COUNT(*) FROM alert_feedback
-        WHERE cell_id = :cellId AND feedback = 'KNOWN_DEVICE'
+        WHERE target_key = :targetKey AND feedback = 'KNOWN_DEVICE'
     """)
-    suspend fun getKnownDeviceCount(cellId: Long): Int
+    suspend fun getKnownDeviceCount(targetKey: String): Int
 
     /** Check if a BSSID has been marked as a KNOWN_DEVICE. */
     @Query("""
@@ -107,8 +118,8 @@ interface AlertFeedbackDao {
     /** Most recent FALSE_POSITIVE feedback matching threat type + cell, for "learning status" display. */
     @Query("""
         SELECT * FROM alert_feedback
-        WHERE threat_type = :threatType AND cell_id = :cellId AND feedback = 'FALSE_POSITIVE'
+        WHERE threat_type = :threatType AND target_key = :targetKey AND feedback = 'FALSE_POSITIVE'
         ORDER BY timestamp DESC LIMIT 1
     """)
-    suspend fun getLatestFalsePositive(threatType: String, cellId: Long): AlertFeedbackEntity?
+    suspend fun getLatestFalsePositive(threatType: String, targetKey: String): AlertFeedbackEntity?
 }

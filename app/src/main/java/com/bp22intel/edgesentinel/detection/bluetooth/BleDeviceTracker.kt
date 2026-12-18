@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -58,15 +58,17 @@ class BleDeviceTracker @Inject constructor(
     ) {
         val address = scanResult.device.address
         val scanRecord = scanResult.scanRecord
-        val now = System.currentTimeMillis()
+        val age = android.os.SystemClock.elapsedRealtimeNanos() - scanResult.timestampNanos
+        if (age !in 0..90_000_000_000L) return
+        val now = System.currentTimeMillis() - age / 1_000_000
         val advHash = computeAdvertisingHash(scanRecord)
         val manufacturerId = trackerIdentifier.getManufacturerId(scanRecord)
         val trackerInfo = trackerIdentifier.identify(scanRecord)
 
-        // Try to find existing device by MAC address first, then by advertising hash
-        // (handles rotating MAC addresses that maintain the same advertising payload)
+        // Generic advertisements and hashes are not continuity evidence across addresses.
+        if (address.isBlank() || address == "02:00:00:00:00:00") return
         val existing = bleDeviceDao.getByMacAddress(address)
-            ?: bleDeviceDao.getByAdvertisingHash(advHash)
+        if (existing != null && existing.lastSeen >= now) return
 
         @SuppressLint("MissingPermission") // BLUETOOTH_CONNECT permission guarded by try-catch with scanRecord fallback
         val deviceName = try {
@@ -88,8 +90,8 @@ class BleDeviceTracker @Inject constructor(
                     lastSeen = now,
                     locationClusters = updatedClusters,
                     seenCount = existing.seenCount + 1,
-                    isTrackerType = trackerInfo != null || existing.isTrackerType,
-                    trackerProtocol = trackerInfo?.protocol?.name ?: existing.trackerProtocol
+                    isTrackerType = trackerInfo != null,
+                    trackerProtocol = trackerInfo?.protocol?.name
                 )
             )
         } else {
@@ -207,7 +209,7 @@ class BleDeviceTracker @Inject constructor(
             }
         }
 
-        // New distinct location — add a new cluster
+        // New distinct location - add a new cluster
         if (clusters.length() < MAX_LOCATION_CLUSTERS) {
             val newCluster = JSONObject().apply {
                 put("lat", lat)

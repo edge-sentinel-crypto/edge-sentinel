@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -32,11 +32,11 @@ interface EstimatedTowerPositionDao {
     @Query("SELECT * FROM estimated_tower_positions WHERE tower_id = :towerId LIMIT 1")
     fun observeByTowerId(towerId: String): Flow<EstimatedTowerPositionEntity?>
 
-    @Query("SELECT * FROM estimated_tower_positions WHERE mcc = :mcc AND mnc = :mnc AND lac = :lac AND cid = :cid LIMIT 1")
-    suspend fun findByCell(mcc: Int, mnc: Int, lac: Int, cid: Int): EstimatedTowerPositionEntity?
+    @Query("SELECT * FROM estimated_tower_positions WHERE mcc = :mcc AND mnc = :mnc AND lac = :lac AND cid = :cid AND radio = :radio LIMIT 1")
+    suspend fun findByCell(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String): EstimatedTowerPositionEntity?
 
-    @Query("SELECT * FROM estimated_tower_positions WHERE mcc = :mcc AND mnc = :mnc AND lac = :lac AND cid = :cid LIMIT 1")
-    fun observeByCell(mcc: Int, mnc: Int, lac: Int, cid: Int): Flow<EstimatedTowerPositionEntity?>
+    @Query("SELECT * FROM estimated_tower_positions WHERE mcc = :mcc AND mnc = :mnc AND lac = :lac AND cid = :cid AND radio = :radio LIMIT 1")
+    fun observeByCell(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String): Flow<EstimatedTowerPositionEntity?>
 
     @Query("SELECT * FROM estimated_tower_positions ORDER BY last_updated DESC")
     fun observeAll(): Flow<List<EstimatedTowerPositionEntity>>

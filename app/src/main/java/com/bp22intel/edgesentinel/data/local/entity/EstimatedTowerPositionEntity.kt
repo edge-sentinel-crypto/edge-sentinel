@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -32,7 +32,7 @@ import androidx.room.PrimaryKey
     ]
 )
 data class EstimatedTowerPositionEntity(
-    /** Composite key: "mcc_mnc_lac_cid" */
+    /** Composite key: "cell:radio:mcc:mnc:area:cid" */
     @PrimaryKey
     @ColumnInfo(name = "tower_id")
     val towerId: String,
@@ -40,7 +40,8 @@ data class EstimatedTowerPositionEntity(
     val mcc: Int,
     val mnc: Int,
     val lac: Int,
-    val cid: Int,
+    val cid: Long,
+    @ColumnInfo(defaultValue = "'UNKNOWN'") val radio: String = "UNKNOWN",
 
     @ColumnInfo(name = "estimated_lat")
     val estimatedLat: Double,

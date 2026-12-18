@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -66,6 +66,8 @@ class BleAlertManager @Inject constructor(
         val details: Map<String, String>
     )
 
+    fun reset() { _activeAlerts.value = emptyList() }
+
     private val _activeAlerts = MutableStateFlow<List<BleAlert>>(emptyList())
     val activeAlerts: StateFlow<List<BleAlert>> = _activeAlerts.asStateFlow()
 
@@ -76,7 +78,9 @@ class BleAlertManager @Inject constructor(
     suspend fun evaluateDevices(devices: List<BleDeviceEntity>) {
         val alerts = mutableListOf<BleAlert>()
 
+        val now = System.currentTimeMillis()
         for (device in devices) {
+            if (now - device.lastSeen !in 0..90_000L) continue
             // Check for persistent followers
             evaluatePersistentFollower(device)?.let { alerts.add(it) }
 
@@ -88,7 +92,7 @@ class BleAlertManager @Inject constructor(
         }
 
         // Check for mass surveillance (many new devices at once)
-        evaluateMassSurveillance()?.let { alerts.add(it) }
+        if (devices.any { now - it.lastSeen in 0..90_000L }) evaluateMassSurveillance()?.let { alerts.add(it) }
 
         _activeAlerts.value = alerts.sortedByDescending { it.confidence }
     }
@@ -111,7 +115,7 @@ class BleAlertManager @Inject constructor(
             type = BleAlertType.PERSISTENT_FOLLOWER,
             deviceEntity = device,
             confidence = confidence,
-            summary = "This device has followed you to $clusterCount locations in the past ${"%.1f".format(hours)} hours",
+            summary = "This BLE address was seen at $clusterCount locations in the past ${"%.1f".format(hours)} hours",
             details = mapOf(
                 "location_clusters" to "$clusterCount",
                 "time_span_hours" to "%.1f".format(hours),
@@ -131,7 +135,7 @@ class BleAlertManager @Inject constructor(
         // Only alert if the tracker has been seen for some time (avoid alerting on
         // brief encounters with others' trackers in public places)
         val timeSpan = device.lastSeen - device.firstSeen
-        if (timeSpan < MIN_FOLLOWING_DURATION_MS && device.seenCount < 3) return null
+        if (timeSpan < MIN_FOLLOWING_DURATION_MS || device.seenCount < 3) return null
 
         val confidence = if (timeSpan > MIN_FOLLOWING_DURATION_MS) 0.85f else 0.50f
 
@@ -149,9 +153,7 @@ class BleAlertManager @Inject constructor(
     }
 
     /**
-     * Detect devices with rotating MACs that maintain consistent advertising data.
-     * This is a signature of a tracker trying to avoid detection by randomizing its
-     * address while keeping the same payload.
+     * Repeated sightings of one address are not proof of address rotation.
      */
     private fun evaluateAnomalousBeacon(device: BleDeviceEntity): BleAlert? {
         // An anomalous beacon has been seen many times but isn't a known tracker
@@ -168,7 +170,7 @@ class BleAlertManager @Inject constructor(
             type = BleAlertType.ANOMALOUS_BEACON,
             deviceEntity = device,
             confidence = 0.60f,
-            summary = "Anomalous BLE beacon: consistent advertising data seen at $clusterCount locations",
+            summary = "Repeated BLE address seen at $clusterCount locations",
             details = mapOf(
                 "advertising_hash" to device.advertisingDataHash,
                 "seen_count" to "${device.seenCount}",
@@ -201,7 +203,7 @@ class BleAlertManager @Inject constructor(
                 trackerProtocol = null
             ),
             confidence = 0.70f,
-            summary = "$newDeviceCount new BLE devices appeared in the last 5 minutes — possible mass surveillance deployment",
+            summary = "$newDeviceCount new BLE devices appeared in the last 5 minutes - possible mass surveillance deployment",
             details = mapOf(
                 "new_device_count" to "$newDeviceCount",
                 "window_minutes" to "5",

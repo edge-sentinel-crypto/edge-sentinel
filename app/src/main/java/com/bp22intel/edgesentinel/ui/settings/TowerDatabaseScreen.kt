@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -118,22 +118,21 @@ fun TowerDatabaseScreen(
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
-        uri?.let { selectedUri ->
-            scope.launch(Dispatchers.IO) {
-                try {
-                    val inputStream = context.contentResolver.openInputStream(selectedUri)
-                    if (inputStream != null) {
-                        viewModel.importFromCsv(inputStream)
-                    } else {
-                        viewModel.setError("Could not open file")
-                    }
-                } catch (e: Exception) {
-                    viewModel.setError("Import failed: ${e.message}")
-                }
-            }
-        }
+        uri?.let { viewModel.importFromUri(it) }
     }
 
+    val packManifest = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf<Uri?>(null) }
+    val packDataPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { data ->
+        val manifest = packManifest.value
+        packManifest.value = null
+        if (data != null && manifest != null) viewModel.importFromUri(data, manifest)
+    }
+    val packPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { manifest ->
+        if (manifest != null) {
+            packManifest.value = manifest
+            packDataPicker.launch(arrayOf("*/*"))
+        }
+    }
     val selectedCount = selectedIso2s.size
 
     LazyColumn(
@@ -596,6 +595,13 @@ fun TowerDatabaseScreen(
         }
 
         item {
+            OutlinedButton(onClick = { packPicker.launch(arrayOf("application/json", "text/plain")) },
+                enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                Text("Offline pack: select manifest, then gzip")
+            }
+        }
+
+        item {
             OutlinedButton(
                 onClick = { filePickerLauncher.launch("*/*") },
                 enabled = !isBusy,
@@ -695,7 +701,7 @@ private fun TowerVerificationExplainer() {
 
         ExplainerSection(
             title = "Can this database be compromised?",
-            body = "Yes — and that's important to understand. Because OpenCelliD is crowdsourced, an attacker could theoretically submit fake entries to \"whitelist\" their surveillance equipment. This is why Edge Sentinel uses a trust scoring system rather than a simple yes/no lookup."
+            body = "Yes - and that's important to understand. Because OpenCelliD is crowdsourced, an attacker could theoretically submit fake entries to \"whitelist\" their surveillance equipment. This is why Edge Sentinel uses a trust scoring system rather than a simple yes/no lookup."
         )
 
         Text(
@@ -714,14 +720,14 @@ private fun TowerVerificationExplainer() {
         Spacer(modifier = Modifier.height(8.dp))
 
         TrustScoreRow("100+ observers", "High trust", StatusClear)
-        TrustScoreRow("50–99 observers", "Good trust", StatusClear)
-        TrustScoreRow("20–49 observers", "Moderate trust", StatusElevated)
-        TrustScoreRow("10–19 observers", "Baseline trust", TextSecondary)
+        TrustScoreRow("50-99 observers", "Good trust", StatusClear)
+        TrustScoreRow("20-49 observers", "Moderate trust", StatusElevated)
+        TrustScoreRow("10-19 observers", "Baseline trust", TextSecondary)
 
         Spacer(modifier = Modifier.height(12.dp))
 
         Text(
-            text = "A tower that hundreds of people have connected to over several years is almost certainly legitimate. A tower with only a few observations could be real — or could be a planted entry.",
+            text = "A tower that hundreds of people have connected to over several years is almost certainly legitimate. A tower with only a few observations could be real - or could be a planted entry.",
             style = MaterialTheme.typography.bodySmall,
             color = TextSecondary
         )
@@ -730,7 +736,7 @@ private fun TowerVerificationExplainer() {
 
         ExplainerSection(
             title = "How does Edge Sentinel use this?",
-            body = "The database is a soft signal, not a veto. A known tower with high trust reduces false positive alerts — you won't get warned about your neighborhood cell tower every day.\n\nBut if a known tower starts behaving suspiciously — sending cipher downgrades, stripping encryption, or flooding identity requests — Edge Sentinel will still alert you. Behavioral evidence always overrides database trust.\n\nThink of it like a background check: a clean record is reassuring, but it doesn't mean someone can't act suspiciously today."
+            body = "The database is a soft signal, not a veto. A known tower with high trust reduces false positive alerts - you won't get warned about your neighborhood cell tower every day.\n\nBut if a known tower starts behaving suspiciously - sending cipher downgrades, stripping encryption, or flooding identity requests - Edge Sentinel will still alert you. Behavioral evidence always overrides database trust.\n\nThink of it like a background check: a clean record is reassuring, but it doesn't mean someone can't act suspiciously today."
         )
 
         ExplainerSection(

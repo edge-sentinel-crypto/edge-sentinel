@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.data.sensor
+
+import com.bp22intel.edgesentinel.sensor.*
 
 import android.content.Context
 import android.os.Build
@@ -33,38 +35,58 @@ class CellInfoCollector @Inject constructor(
     private val telephonyManager: TelephonyManager
         get() = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
 
+    @Volatile var coverage = SensorCoverageState(SensorSource.CELLULAR, Coverage.UNAVAILABLE)
+        private set
+
+    @Suppress("MissingPermission")
+    fun servingContext(): com.bp22intel.edgesentinel.detection.detectors.ServingContext {
+        val manager = telephonyManager
+        val sub = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) manager.subscriptionId
+            else android.telephony.SubscriptionManager.getDefaultDataSubscriptionId()
+        return com.bp22intel.edgesentinel.detection.detectors.ServingContext(sub,
+            runCatching { manager.isNetworkRoaming }.getOrNull(), false)
+    }
+
     @Suppress("MissingPermission")
     fun getCurrentCellInfo(): List<CellTower> {
         val now = System.currentTimeMillis()
         val cellInfoList = try {
             telephonyManager.allCellInfo ?: emptyList()
         } catch (e: SecurityException) {
-            emptyList()
+            coverage = SensorCoverageState(SensorSource.CELLULAR, Coverage.DENIED, "permission")
+            return emptyList()
         }
 
-        return cellInfoList.mapNotNull { cellInfo ->
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        val cells = cellInfoList.mapNotNull { cellInfo ->
+            @Suppress("DEPRECATION")
+            val stamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) cellInfo.timestampMillis
+                else cellInfo.timeStamp / 1_000_000
+            val age = elapsed - stamp
+            if (stamp <= 0L || age !in 0..60_000L) return@mapNotNull null
+            val capturedAt = now - age
             val isReg = cellInfo.isRegistered
             when {
                 cellInfo is CellInfoLte -> {
                     val identity = cellInfo.cellIdentity
                     val signal = cellInfo.cellSignalStrength
                     val mcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        identity.mccString?.toIntOrNull() ?: 0
+                        identity.mccString?.toIntOrNull() ?: -1
                     } else {
                         @Suppress("DEPRECATION")
                         val v = identity.mcc
-                        if (v == Int.MAX_VALUE) 0 else v
+                        v
                     }
                     val mnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        identity.mncString?.toIntOrNull() ?: 0
+                        identity.mncString?.toIntOrNull() ?: -1
                     } else {
                         @Suppress("DEPRECATION")
                         val v = identity.mnc
-                        if (v == Int.MAX_VALUE) 0 else v
+                        v
                     }
                     CellTower(
                         id = 0,
-                        cid = identity.ci,
+                        cid = identity.ci.toLong(),
                         lacTac = identity.tac,
                         mcc = mcc,
                         mnc = mnc,
@@ -72,8 +94,8 @@ class CellInfoCollector @Inject constructor(
                         networkType = NetworkType.LTE,
                         latitude = null,
                         longitude = null,
-                        firstSeen = now,
-                        lastSeen = now,
+                        firstSeen = capturedAt,
+                        lastSeen = capturedAt,
                         timesSeen = 1,
                         earfcn = identity.earfcn,
                         pci = identity.pci,
@@ -82,28 +104,28 @@ class CellInfoCollector @Inject constructor(
                 }
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cellInfo is CellInfoNr -> {
                     // CellInfoNr is guarded by SDK_INT >= Q
-                    extractNrCellTower(cellInfo, now)?.copy(isRegistered = isReg)
+                    extractNrCellTower(cellInfo, capturedAt).copy(isRegistered = isReg)
                 }
                 cellInfo is CellInfoGsm -> {
                     val identity = cellInfo.cellIdentity
                     val signal = cellInfo.cellSignalStrength
                     val mcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        identity.mccString?.toIntOrNull() ?: 0
+                        identity.mccString?.toIntOrNull() ?: -1
                     } else {
                         @Suppress("DEPRECATION")
                         val v = identity.mcc
-                        if (v == Int.MAX_VALUE) 0 else v
+                        v
                     }
                     val mnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        identity.mncString?.toIntOrNull() ?: 0
+                        identity.mncString?.toIntOrNull() ?: -1
                     } else {
                         @Suppress("DEPRECATION")
                         val v = identity.mnc
-                        if (v == Int.MAX_VALUE) 0 else v
+                        v
                     }
                     CellTower(
                         id = 0,
-                        cid = identity.cid,
+                        cid = identity.cid.toLong(),
                         lacTac = identity.lac,
                         mcc = mcc,
                         mnc = mnc,
@@ -111,8 +133,8 @@ class CellInfoCollector @Inject constructor(
                         networkType = NetworkType.GSM,
                         latitude = null,
                         longitude = null,
-                        firstSeen = now,
-                        lastSeen = now,
+                        firstSeen = capturedAt,
+                        lastSeen = capturedAt,
                         timesSeen = 1,
                         earfcn = identity.arfcn,
                         isRegistered = isReg
@@ -122,22 +144,22 @@ class CellInfoCollector @Inject constructor(
                     val identity = cellInfo.cellIdentity
                     val signal = cellInfo.cellSignalStrength
                     val mcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        identity.mccString?.toIntOrNull() ?: 0
+                        identity.mccString?.toIntOrNull() ?: -1
                     } else {
                         @Suppress("DEPRECATION")
                         val v = identity.mcc
-                        if (v == Int.MAX_VALUE) 0 else v
+                        v
                     }
                     val mnc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        identity.mncString?.toIntOrNull() ?: 0
+                        identity.mncString?.toIntOrNull() ?: -1
                     } else {
                         @Suppress("DEPRECATION")
                         val v = identity.mnc
-                        if (v == Int.MAX_VALUE) 0 else v
+                        v
                     }
                     CellTower(
                         id = 0,
-                        cid = identity.cid,
+                        cid = identity.cid.toLong(),
                         lacTac = identity.lac,
                         mcc = mcc,
                         mnc = mnc,
@@ -145,8 +167,8 @@ class CellInfoCollector @Inject constructor(
                         networkType = NetworkType.WCDMA,
                         latitude = null,
                         longitude = null,
-                        firstSeen = now,
-                        lastSeen = now,
+                        firstSeen = capturedAt,
+                        lastSeen = capturedAt,
                         timesSeen = 1,
                         earfcn = identity.uarfcn,
                         pci = identity.psc,
@@ -158,23 +180,28 @@ class CellInfoCollector @Inject constructor(
                     val signal = cellInfo.cellSignalStrength
                     CellTower(
                         id = 0,
-                        cid = identity.basestationId,
+                        cid = identity.basestationId.toLong(),
                         lacTac = identity.networkId,
                         mcc = 0,
                         mnc = identity.systemId,
                         signalStrength = signal.dbm,
                         networkType = NetworkType.CDMA,
-                        latitude = identity.latitude.toDouble(),
-                        longitude = identity.longitude.toDouble(),
-                        firstSeen = now,
-                        lastSeen = now,
+                        latitude = cdmaDegrees(identity.latitude, 90),
+                        longitude = cdmaDegrees(identity.longitude, 180),
+                        firstSeen = capturedAt,
+                        lastSeen = capturedAt,
                         timesSeen = 1,
                         isRegistered = isReg
                     )
                 }
                 else -> null
-            }
+            }?.takeIf { it.usableRadio() }
         }
+        val capture = cells.maxOfOrNull { it.lastSeen }
+        coverage = SensorCoverageState(SensorSource.CELLULAR,
+            if (capture != null) Coverage.ACTIVE else if (cellInfoList.isEmpty()) Coverage.UNAVAILABLE else Coverage.STALE,
+            capturedAtMs = capture, receivedElapsedMs = capture?.let { elapsed - (now - it) })
+        return cells
     }
 
     /**
@@ -199,10 +226,10 @@ class CellInfoCollector @Inject constructor(
 
         return CellTower(
             id = 0,
-            cid = identity.nci.toInt(),
+            cid = identity.nci,
             lacTac = identity.tac,
-            mcc = identity.mccString?.toIntOrNull() ?: 0,
-            mnc = identity.mncString?.toIntOrNull() ?: 0,
+            mcc = identity.mccString?.toIntOrNull() ?: -1,
+            mnc = identity.mncString?.toIntOrNull() ?: -1,
             signalStrength = signalDbm,
             networkType = NetworkType.NR,
             latitude = null,
@@ -219,11 +246,11 @@ class CellInfoCollector @Inject constructor(
      * Get the NR override network type from TelephonyDisplayInfo.
      *
      * Returns a string indicating the NR connection mode:
-     * - "NR_NSA" — Non-Standalone (EN-DC with LTE anchor)
-     * - "NR_NSA_MMWAVE" — NSA on mmWave carrier
-     * - "NR_ADVANCED" — NR with carrier aggregation
-     * - "NR_SA" — Standalone (if dataNetworkType is NR)
-     * - null — not on NR
+     * - "NR_NSA" - Non-Standalone (EN-DC with LTE anchor)
+     * - "NR_NSA_MMWAVE" - NSA on mmWave carrier
+     * - "NR_ADVANCED" - NR with carrier aggregation
+     * - "NR_SA" - Standalone (if dataNetworkType is NR)
+     * - null - not on NR
      */
     @RequiresApi(Build.VERSION_CODES.R)
     @Suppress("MissingPermission")
@@ -290,4 +317,16 @@ class CellInfoCollector @Inject constructor(
             NetworkType.UNKNOWN
         }
     }
+}
+
+internal fun cdmaDegrees(raw: Int, bound: Int): Double? =
+    (raw / 14400.0).takeIf { it in -bound.toDouble()..bound.toDouble() }
+
+/** A raw LTE timing advance must never be attached by CID alone. */
+@Suppress("DEPRECATION")
+internal fun android.telephony.CellIdentityLte.timingIdentity(): com.bp22intel.edgesentinel.domain.model.TowerIdentity? {
+    val country = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) mccString?.toIntOrNull() ?: return null else mcc
+    val network = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) mncString?.toIntOrNull() ?: return null else mnc
+    if (country !in 1..999 || network !in 0..999 || tac !in 0 until Int.MAX_VALUE || ci !in 0 until Int.MAX_VALUE) return null
+    return com.bp22intel.edgesentinel.domain.model.TowerIdentity("LTE", country, network, tac, ci.toLong())
 }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -30,11 +30,13 @@ object ScanThreatLevels {
     private val KEY_DETECTION_SENSITIVITY = stringPreferencesKey("detection_sensitivity")
 
     /** Reads `detection_sensitivity` from the settings DataStore. Defaults to MEDIUM. */
-    suspend fun readSensitivity(dataStore: DataStore<Preferences>): DetectionSensitivity {
+    suspend fun readSensitivity(dataStore: DataStore<Preferences>, context: android.content.Context? = null): DetectionSensitivity {
         return try {
+            if (context != null && com.bp22intel.edgesentinel.travel.TravelMode.active(context)) return DetectionSensitivity.HIGH
             val name = dataStore.data.first()[KEY_DETECTION_SENSITIVITY]
             if (name == null) DetectionSensitivity.MEDIUM else DetectionSensitivity.valueOf(name)
-        } catch (_: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) {
             DetectionSensitivity.MEDIUM
         }
     }

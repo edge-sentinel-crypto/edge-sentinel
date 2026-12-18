@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,6 +10,8 @@
 
 package com.bp22intel.edgesentinel.ui.bluetooth
 
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flatMapLatest
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bp22intel.edgesentinel.data.local.entity.BleDeviceEntity
@@ -46,17 +48,14 @@ class BluetoothViewModel @Inject constructor(
     val trackers: StateFlow<List<BleDeviceEntity>> = deviceTracker.getTrackers()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _recentDevices = MutableStateFlow<List<BleDeviceEntity>>(emptyList())
-    val recentDevices: StateFlow<List<BleDeviceEntity>> = _recentDevices.asStateFlow()
-
-    init {
-        viewModelScope.launch {
-            val twoHoursAgo = System.currentTimeMillis() - 2 * 60 * 60 * 1000L
-            deviceTracker.getRecentDevices(twoHoursAgo).collect { devices ->
-                _recentDevices.value = devices
-            }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val recentDevices = flow {
+        while (true) {
+            emit(System.currentTimeMillis() - 7_200_000L)
+            kotlinx.coroutines.delay(30_000)
         }
-    }
+    }.flatMapLatest { deviceTracker.getRecentDevices(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(0, 0), emptyList())
 
     fun startScanning() {
         detector.startScanning()

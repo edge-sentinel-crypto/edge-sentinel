@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.fusion
+
+import kotlinx.coroutines.*
 
 import com.bp22intel.edgesentinel.domain.model.ContributingSignal
 import com.bp22intel.edgesentinel.domain.model.FusedThreatAssessment
@@ -27,31 +29,56 @@ class SensorFusionEngine @Inject constructor(
     private val threatNarrator: ThreatNarrator
 ) {
     private val _currentAssessment = MutableStateFlow(FusedThreatAssessment.clear())
-    val currentAssessment: StateFlow<FusedThreatAssessment> = _currentAssessment.asStateFlow()
+    private val assessment = _currentAssessment.asStateFlow()
+    val currentAssessment: StateFlow<FusedThreatAssessment>
+        get() { tick(); return assessment }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var timer: Job? = null
+    private var nextExpiry = Long.MAX_VALUE
+    private val deadlines = linkedMapOf<String, Long>()
+    private val replays = linkedMapOf<String, Long>()
+    private var baselineDeadline = Long.MAX_VALUE
+    private val evidence = MutableStateFlow<Map<String, List<String>>>(emptyMap())
+    val matchedEventIds = evidence.asStateFlow()
+    internal var wallTime: () -> Long = System::currentTimeMillis
+    internal var elapsed = { System.nanoTime() / 1_000_000 }
+    private data class TrendPoint(val timestamp: Long, val overallLevel: FusedThreatLevel)
 
     private val activeDetections = mutableListOf<ActiveDetection>()
-    private val assessmentHistory = mutableListOf<FusedThreatAssessment>()
+    private val assessmentHistory = mutableListOf<TrendPoint>()
 
     var correlationWindowMs: Long = 5 * 60 * 1000L
     private var baselineAnomalyScore: Double = 0.0
     private var peerCorroborationCount: Int = 0
 
     @Synchronized
-    fun ingestDetection(detection: ActiveDetection) {
-        pruneExpiredDetections()
-        activeDetections.add(detection)
-        recomputeAssessment()
-    }
+    fun ingestDetection(detection: ActiveDetection) = ingestDetections(listOf(detection))
 
     @Synchronized
     fun ingestDetections(detections: List<ActiveDetection>) {
+        val now = wallTime()
         pruneExpiredDetections()
-        activeDetections.addAll(detections)
-        recomputeAssessment()
+        var changed = false
+        for (d in detections) {
+            val age = now - d.timestamp
+            if (age !in 0 until correlationWindowMs || d.eventId in deadlines || !d.score.isFinite()) continue
+            val replay = "${d.sensorCategory}:${FusionEvent.canonical(d.detectionType)}:${d.lineageId}"
+            if (d.eventId.isBlank() || d.lineageId.isBlank() || replay in replays) continue
+            if (activeDetections.size >= 512) activeDetections.removeAt(0)
+            val deadline = elapsed() + correlationWindowMs - age
+            deadlines[d.eventId] = deadline
+            replays[replay] = deadline
+            if (deadlines.size > 1024) deadlines.remove(deadlines.keys.first())
+            if (replays.size > 1024) replays.remove(replays.keys.first())
+            activeDetections.add(d.copy(detectionType = FusionEvent.canonical(d.detectionType)))
+            changed = true
+        }
+        if (changed || elapsed() >= nextExpiry) recomputeAssessment()
     }
 
     @Synchronized
     fun updateBaselineAnomalyScore(score: Double) {
+        baselineDeadline = elapsed() + correlationWindowMs
         baselineAnomalyScore = score.coerceIn(0.0, 1.0)
         recomputeAssessment()
     }
@@ -63,39 +90,48 @@ class SensorFusionEngine @Inject constructor(
     }
 
     /**
-     * Dismiss (remove) active detections matching [detectionType].
+     * Dismiss the one active detection matching [eventId].
      * Called when a user marks an alert as known-device or false-positive.
      */
     @Synchronized
-    fun dismissDetection(detectionType: String) {
-        activeDetections.removeAll { it.detectionType == detectionType }
+    fun dismissDetection(eventId: String) {
+        activeDetections.removeAll { it.eventId == eventId }
         recomputeAssessment()
     }
 
-    /**
-     * Force a full recalculation of the current assessment.
-     * Useful after external state changes (e.g., alert feedback).
-     */
     @Synchronized
-    fun recalculate() {
-        pruneExpiredDetections()
+    fun trustWifiTarget(key: String) {
+        activeDetections.removeAll { it.sensorCategory == SensorCategory.WIFI && it.targetKey == key &&
+            "WIFI_SECURITY_DOWNGRADE" !in it.facets }
         recomputeAssessment()
     }
 
-    /**
-     * Full reset: clears all active detections and recomputes.
-     * Used after trust actions (Known Device/Network) to ensure
-     * stale detections from before the trust don't linger.
-     * The next scan cycle will re-populate with only untrusted detections.
-     */
     @Synchronized
-    fun recalculateClean() {
-        activeDetections.clear()
+    fun dismissTarget(key: String) {
+        if (key.isBlank()) return
+        activeDetections.removeAll { it.targetKey == key }
         recomputeAssessment()
+    }
+
+    @Synchronized
+    fun recalculate() = recomputeAssessment()
+
+    @Synchronized
+    fun tick() {
+        if (elapsed() >= nextExpiry || activeDetections.any { wallTime() - it.timestamp >= correlationWindowMs }) {
+            recomputeAssessment()
+        }
     }
 
     @Synchronized
     fun clearAll() {
+        timer?.cancel()
+        nextExpiry = Long.MAX_VALUE
+        baselineDeadline = Long.MAX_VALUE
+        evidence.value = emptyMap()
+        deadlines.clear()
+        replays.clear()
+        assessmentHistory.clear()
         activeDetections.clear()
         baselineAnomalyScore = 0.0
         peerCorroborationCount = 0
@@ -103,15 +139,36 @@ class SensorFusionEngine @Inject constructor(
     }
 
     private fun pruneExpiredDetections() {
-        val cutoff = System.currentTimeMillis() - correlationWindowMs
-        activeDetections.removeAll { it.timestamp < cutoff }
+        val time = elapsed()
+        val now = wallTime()
+        deadlines.entries.removeAll { it.value <= time }
+        replays.entries.removeAll { it.value <= time }
+        activeDetections.removeAll { it.eventId !in deadlines || now - it.timestamp >= correlationWindowMs }
+        if (time >= baselineDeadline) {
+            baselineDeadline = Long.MAX_VALUE
+            baselineAnomalyScore = 0.0
+        }
     }
 
     private fun recomputeAssessment() {
-        val now = System.currentTimeMillis()
+        val now = wallTime()
         pruneExpiredDetections()
-
+        val next = minOf(baselineDeadline, deadlines.values.minOrNull() ?: Long.MAX_VALUE)
+        if (nextExpiry != next) {
+            timer?.cancel()
+            nextExpiry = next
+            if (next != Long.MAX_VALUE) timer = scope.launch {
+                delay((next - elapsed()).coerceAtLeast(1))
+                synchronized(this@SensorFusionEngine) {
+                    if (nextExpiry == next) {
+                        nextExpiry = Long.MAX_VALUE
+                        recomputeAssessment()
+                    }
+                }
+            }
+        }
         if (activeDetections.isEmpty() && baselineAnomalyScore <= 0.3) {
+            evidence.value = emptyMap()
             val assessment = FusedThreatAssessment.clear()
             recordAndEmit(assessment)
             return
@@ -123,26 +180,12 @@ class SensorFusionEngine @Inject constructor(
         }
 
         // Spatial correlation: cluster detections at same location
-        val spatialGroups = groupByLocation(temporallyCorrelated)
-
-        // Run rule engine
-        val rules = FusionRuleSet.getAllRules()
-        val matchedRules = mutableListOf<FusionRule>()
-
-        for (rule in rules) {
-            val matched = if (rule.requireSameLocation) {
-                // Check each spatial group separately
-                spatialGroups.values.any { group -> rule.matches(group) }
-            } else {
-                rule.matches(temporallyCorrelated)
-            }
-
-            if (matched) {
-                matchedRules.add(rule)
-            }
+        val matches = FusionRuleSet.getAllRules().mapNotNull { rule ->
+            rule.evidence(temporallyCorrelated)?.let { rule to it }
         }
+        evidence.value = matches.associate { (rule, ids) -> rule.id to ids }
+        val matchedRules = matches.map { it.first }
 
-        // Compute overall threat level from matched rules
         var overallLevel = matchedRules
             .maxByOrNull { it.resultingThreatLevel.ordinal_rank }
             ?.resultingThreatLevel
@@ -259,7 +302,7 @@ class SensorFusionEngine @Inject constructor(
     private fun computeTrend(): ThreatTrend {
         if (assessmentHistory.size < 2) return ThreatTrend.STABLE
 
-        val oneHourAgo = System.currentTimeMillis() - 60 * 60 * 1000L
+        val oneHourAgo = wallTime() - 60 * 60 * 1000L
         val recentHistory = assessmentHistory.filter { it.timestamp > oneHourAgo }
         if (recentHistory.size < 2) return ThreatTrend.STABLE
 
@@ -277,27 +320,11 @@ class SensorFusionEngine @Inject constructor(
         }
     }
 
-    private fun groupByLocation(
-        detections: List<ActiveDetection>
-    ): Map<String, List<ActiveDetection>> {
-        val locationPrecision = 0.001 // ~111m at equator
-        return detections.groupBy { detection ->
-            val lat = detection.latitude
-            val lon = detection.longitude
-            if (lat != null && lon != null) {
-                val roundedLat = (lat / locationPrecision).toLong()
-                val roundedLon = (lon / locationPrecision).toLong()
-                "$roundedLat,$roundedLon"
-            } else {
-                "unknown"
-            }
-        }
-    }
-
     private fun recordAndEmit(assessment: FusedThreatAssessment) {
-        assessmentHistory.add(assessment)
+        assessmentHistory.add(TrendPoint(assessment.timestamp, assessment.overallLevel))
+        if (assessmentHistory.size > 256) assessmentHistory.removeAt(0)
         // Keep last hour of history
-        val oneHourAgo = System.currentTimeMillis() - 60 * 60 * 1000L
+        val oneHourAgo = wallTime() - 60 * 60 * 1000L
         assessmentHistory.removeAll { it.timestamp < oneHourAgo }
         _currentAssessment.value = assessment
     }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -26,14 +26,14 @@ class CellRepositoryImpl @Inject constructor(
     private val cellDao: CellDao
 ) : CellRepository {
 
-    override suspend fun insertOrUpdateCell(cell: CellTower): Unit = WipeInProgress.access {
+    override suspend fun insertOrUpdateCell(cell: CellTower): Long = WipeInProgress.access {
         cellDao.upsertByIdentity(cell.toEntity())
     }
 
     override fun getAllCells(): Flow<List<CellTower>> =
         WipeInProgress.guard(cellDao.getAll().map { entities -> entities.map { it.toDomain() } })
 
-    override suspend fun getCellByCid(cid: Int): CellTower? = WipeInProgress.access {
+    override suspend fun getCellByCid(cid: Long): CellTower? = WipeInProgress.access {
         cellDao.getByCid(cid)?.toDomain()
     }
 

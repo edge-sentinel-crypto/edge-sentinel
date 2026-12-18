@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -43,7 +43,7 @@ import javax.inject.Singleton
  * - **Cause 21 (SYNCH_FAILURE):** The phone attempted mutual authentication
  *   (AKA) and the network failed. A real carrier always passes AKA; only a
  *   fake tower without access to the HSS/UDM authentication keys will fail.
- * - **Cause 6 (ILLEGAL_ME):** Network rejected the device — may indicate an
+ * - **Cause 6 (ILLEGAL_ME):** Network rejected the device - may indicate an
  *   IMSI catcher that rejects after harvesting the IMEI.
  * - **Cause 3 (ILLEGAL_UE):** Network rejected the subscriber identity.
  * - **Rapid registration/deregistration oscillation:** The phone keeps
@@ -53,9 +53,9 @@ import javax.inject.Singleton
  * On Android < 12, this detector gracefully degrades and returns null.
  *
  * References:
- * - 3GPP TS 24.301 § 9.9.3.9 — EMM cause codes
- * - EFF Rayhunter — SYNCH_FAILURE heuristic
- * - Tucker et al., NDSS 2025 — identity-exposing message analysis
+ * - 3GPP TS 24.301 § 9.9.3.9 - EMM cause codes
+ * - EFF Rayhunter - SYNCH_FAILURE heuristic
+ * - Tucker et al., NDSS 2025 - identity-exposing message analysis
  */
 @Singleton
 class RegistrationFailureDetector @Inject constructor(
@@ -87,13 +87,14 @@ class RegistrationFailureDetector @Inject constructor(
         val domain: Int,
         val chosenPlmn: String,
         /** CID extracted from the failing CellIdentity, or null if unavailable. */
-        val cellId: Int?,
+        val cellId: Long?,
         /** TAC/LAC extracted from the failing CellIdentity, or null. */
         val tacLac: Int?,
         /** MCC from the failing cell, or null. */
         val mcc: Int?,
         /** MNC from the failing cell, or null. */
-        val mnc: Int?
+        val mnc: Int?,
+        val radio: String? = null
     )
 
     private val events = ArrayDeque<RegistrationFailureEvent>(BUFFER_CAPACITY)
@@ -139,9 +140,9 @@ class RegistrationFailureDetector @Inject constructor(
 
         /** Cause codes strongly associated with fake towers. */
         private val HIGH_SUSPICION_CAUSES = setOf(
-            CAUSE_SYNCH_FAILURE,   // Authentication failed — the smoking gun
-            CAUSE_ILLEGAL_UE,      // Rejected subscriber — may be post-IMSI-harvest
-            CAUSE_ILLEGAL_ME,      // Rejected device — may be post-IMEI-harvest
+            CAUSE_SYNCH_FAILURE,   // Authentication failed - the smoking gun
+            CAUSE_ILLEGAL_UE,      // Rejected subscriber - may be post-IMSI-harvest
+            CAUSE_ILLEGAL_ME,      // Rejected device - may be post-IMEI-harvest
             CAUSE_IMEI_NOT_ACCEPTED
         )
 
@@ -162,20 +163,20 @@ class RegistrationFailureDetector @Inject constructor(
     }
 
     // -----------------------------------------------------------------
-    // Initialization — register callbacks on API 31+
+    // Initialization - register callbacks on API 31+
     // -----------------------------------------------------------------
 
     init {
         registerCallbacksIfSupported()
     }
 
-    private fun registerCallbacksIfSupported() {
+    @Synchronized private fun registerCallbacksIfSupported() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !callbackRegistered) {
             try {
                 registerApi31Callbacks()
                 callbackRegistered = true
             } catch (_: SecurityException) {
-                // Missing READ_PHONE_STATE — callback can't be registered yet.
+                // Missing READ_PHONE_STATE - callback can't be registered yet.
                 // Will be retried on next analyze() call.
             }
         }
@@ -204,7 +205,14 @@ class RegistrationFailureDetector @Inject constructor(
                     cellId = cid,
                     tacLac = tacLac,
                     mcc = mcc,
-                    mnc = mnc
+                    mnc = mnc,
+                    radio = when (cellIdentity) {
+                        is CellIdentityNr -> "NR"
+                        is CellIdentityLte -> "LTE"
+                        is CellIdentityWcdma -> "UMTS"
+                        is CellIdentityGsm -> "GSM"
+                        else -> null
+                    }
                 )
                 synchronized(eventsLock) {
                     if (events.size >= BUFFER_CAPACITY) events.removeFirst()
@@ -265,16 +273,16 @@ class RegistrationFailureDetector @Inject constructor(
         val indicators = mutableMapOf<String, String>()
         var score = 0.0
 
-        // ---- Check 1: SYNCH_FAILURE (cause 21) — the smoking gun ----
+        // ---- Check 1: SYNCH_FAILURE (cause 21) - the smoking gun ----
         val synchFailures = recentEvents.filter { it.causeCode == CAUSE_SYNCH_FAILURE }
         if (synchFailures.isNotEmpty()) {
-            val contribution = 4.0  // Very high — this is the #1 indicator
+            val contribution = 4.0  // Very high - this is the #1 indicator
             score += contribution
             val latest = synchFailures.maxBy { it.timestampMs }
             val cellDesc = describeCellId(latest)
             indicators["synch_failure"] =
                 "Authentication SYNCH_FAILURE (cause 21) detected ${synchFailures.size} time(s) " +
-                "in last 5 min$cellDesc — network failed mutual authentication (AKA)"
+                "in last 5 min$cellDesc - network failed mutual authentication (AKA)"
         }
 
         // ---- Check 2: Other high-suspicion cause codes ----
@@ -289,7 +297,7 @@ class RegistrationFailureDetector @Inject constructor(
                 score += contribution
                 indicators[key] =
                     "Registration rejected with cause ${event.causeCode} " +
-                    "(${describeCauseCode(event.causeCode)}) — $count occurrence(s)${describeCellId(event)}"
+                    "(${describeCauseCode(event.causeCode)}) - $count occurrence(s)${describeCellId(event)}"
             }
         }
 
@@ -310,20 +318,22 @@ class RegistrationFailureDetector @Inject constructor(
             score += contribution
             indicators["rapid_failure_burst"] =
                 "${recentEvents.size} registration failures in last 5 min across cause codes " +
-                "${uniqueCauses.joinToString()} — possible rogue tower nearby"
+                "${uniqueCauses.joinToString()} - possible rogue tower nearby"
         }
 
         // ---- Check 5: Correlate failures with current serving cells ----
         if (cells.isNotEmpty() && recentEvents.isNotEmpty()) {
-            val currentCids = cells.map { it.cid }.toSet()
-            val failedOnCurrentCell = recentEvents.filter { it.cellId != null && it.cellId in currentCids }
+            val serving = cells.singleOrNull { it.isRegistered }
+            val failedOnCurrentCell = recentEvents.filter { event ->
+                serving != null && event.cellId == serving.cid && event.tacLac == serving.lacTac &&
+                    event.radio == serving.radio && event.mcc == serving.mcc && event.mnc == serving.mnc
+            }
             if (failedOnCurrentCell.isNotEmpty()) {
                 val contribution = 1.5
                 score += contribution
                 val cids = failedOnCurrentCell.mapNotNull { it.cellId }.distinct()
                 indicators["failure_on_serving_cell"] =
-                    "Registration failure(s) on currently visible cell(s): ${cids.joinToString()} — " +
-                    "device may be actively targeted"
+                    "Observed registration failure on serving cell ${cids.joinToString()}"
             }
         }
 
@@ -344,8 +354,8 @@ class RegistrationFailureDetector @Inject constructor(
                 val contribution = 2.0
                 score += contribution
                 indicators["service_oscillation"] =
-                    "$oscillations service state oscillations in last 2 min — " +
-                    "device repeatedly connecting/disconnecting (rogue tower forcing re-attach)"
+                    "$oscillations service state oscillations in last 2 min - " +
+                    "device repeatedly connecting/disconnecting, cause unknown"
             }
         }
 
@@ -363,7 +373,10 @@ class RegistrationFailureDetector @Inject constructor(
             score = score,
             confidence = confidence,
             summary = buildSummary(indicators, synchFailures.isNotEmpty()),
-            details = indicators
+            details = indicators + mapOf("failure_count" to recentEvents.size.toString(),
+                "observedFailure" to recentEvents.isNotEmpty().toString(),
+                "lineageId" to "registration:${recentEvents.lastOrNull()?.timestampMs ?: recentTransitions.lastOrNull()?.timestampMs}") +
+                registrationTarget(recentEvents)
         )
     }
 
@@ -374,11 +387,21 @@ class RegistrationFailureDetector @Inject constructor(
     /**
      * Extract CID, TAC/LAC, MCC, MNC from a [CellIdentity] across all RAT types.
      */
+    private fun registrationTarget(events: List<RegistrationFailureEvent>): Map<String, String> {
+        val targets = events.map { e ->
+            if (e.radio == null || e.mcc == null || e.mnc == null || e.tacLac == null || e.cellId == null) null
+            else com.bp22intel.edgesentinel.domain.model.TowerIdentity(e.radio, e.mcc, e.mnc, e.tacLac, e.cellId)
+        }.distinct()
+        val target = targets.singleOrNull() ?: return mapOf("targetUnresolved" to "true")
+        return mapOf("radio" to target.radio, "cid" to target.cid.toString(), "lac" to target.area.toString(),
+            "mcc" to target.mcc.toString(), "mnc" to target.mnc.toString())
+    }
+
     private fun extractCellFields(cellIdentity: CellIdentity): CellFields {
         return when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cellIdentity is CellIdentityNr -> {
                 CellFields(
-                    cid = cellIdentity.nci.let { if (it == Long.MAX_VALUE) null else it.toInt() },
+                    cid = cellIdentity.nci.takeIf { com.bp22intel.edgesentinel.domain.model.validCid(it) },
                     tacLac = cellIdentity.tac.let { if (it == Int.MAX_VALUE) null else it },
                     mcc = cellIdentity.mccString?.toIntOrNull(),
                     mnc = cellIdentity.mncString?.toIntOrNull()
@@ -398,7 +421,7 @@ class RegistrationFailureDetector @Inject constructor(
                     cellIdentity.mnc.let { if (it == Int.MAX_VALUE) null else it }
                 }
                 CellFields(
-                    cid = cellIdentity.ci.let { if (it == Int.MAX_VALUE) null else it },
+                    cid = cellIdentity.ci.takeUnless { it == Int.MAX_VALUE }?.toLong(),
                     tacLac = cellIdentity.tac.let { if (it == Int.MAX_VALUE) null else it },
                     mcc = mcc,
                     mnc = mnc
@@ -418,7 +441,7 @@ class RegistrationFailureDetector @Inject constructor(
                     cellIdentity.mnc.let { if (it == Int.MAX_VALUE) null else it }
                 }
                 CellFields(
-                    cid = cellIdentity.cid.let { if (it == Int.MAX_VALUE) null else it },
+                    cid = cellIdentity.cid.takeUnless { it == Int.MAX_VALUE }?.toLong(),
                     tacLac = cellIdentity.lac.let { if (it == Int.MAX_VALUE) null else it },
                     mcc = mcc,
                     mnc = mnc
@@ -438,7 +461,7 @@ class RegistrationFailureDetector @Inject constructor(
                     cellIdentity.mnc.let { if (it == Int.MAX_VALUE) null else it }
                 }
                 CellFields(
-                    cid = cellIdentity.cid.let { if (it == Int.MAX_VALUE) null else it },
+                    cid = cellIdentity.cid.takeUnless { it == Int.MAX_VALUE }?.toLong(),
                     tacLac = cellIdentity.lac.let { if (it == Int.MAX_VALUE) null else it },
                     mcc = mcc,
                     mnc = mnc
@@ -449,7 +472,7 @@ class RegistrationFailureDetector @Inject constructor(
     }
 
     private data class CellFields(
-        val cid: Int?,
+        val cid: Long?,
         val tacLac: Int?,
         val mcc: Int?,
         val mnc: Int?
@@ -483,24 +506,24 @@ class RegistrationFailureDetector @Inject constructor(
     private fun buildSummary(indicators: Map<String, String>, hasSynchFailure: Boolean): String {
         return when {
             hasSynchFailure ->
-                "⚠\uFE0F AUTHENTICATION FAILURE: Network failed mutual authentication (AKA) — " +
+                "⚠\uFE0F AUTHENTICATION FAILURE: Network failed mutual authentication (AKA) - " +
                 "this is the strongest indicator of a fake cell tower / IMSI catcher"
 
             indicators.containsKey("service_oscillation") &&
                 indicators.any { it.key.startsWith("reg_reject_cause_") } ->
-                "Registration rejections with service state oscillation — " +
+                "Registration rejections with service state oscillation - " +
                 "device is being repeatedly rejected by a suspicious tower"
 
             indicators.containsKey("rapid_failure_burst") ->
-                "Multiple registration failures detected in rapid succession — " +
+                "Multiple registration failures detected in rapid succession - " +
                 "possible rogue base station nearby"
 
             indicators.any { it.key.startsWith("reg_reject_cause_") } ->
-                "Registration rejected with suspicious cause code — " +
+                "Registration rejected with suspicious cause code - " +
                 "possible fake tower harvesting device identifiers"
 
             indicators.containsKey("service_oscillation") ->
-                "Rapid service state oscillation detected — device repeatedly " +
+                "Rapid service state oscillation detected - device repeatedly " +
                 "connecting and disconnecting from network"
 
             else ->

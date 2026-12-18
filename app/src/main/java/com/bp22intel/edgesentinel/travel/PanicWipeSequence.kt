@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -37,6 +37,7 @@ class PanicWipeSequence(
         private set
 
     suspend fun run(): WipeResult {
+        databaseClosed = false
         WipeInProgress.begin()
         val errors = mutableListOf<String>()
 
@@ -66,6 +67,7 @@ class PanicWipeSequence(
             }
         }
 
+        if (!databaseClosed) return WipeResult.of(0, errors)
         val first = runWipe()
         if (first.success) return WipeResult.of(first.filesDeleted, errors)
 

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -22,6 +22,22 @@ object NotificationChannels {
     const val WARNING = "edge_sentinel_warning"
     const val MONITORING = "edge_sentinel_monitoring"
     const val MESH = "edge_sentinel_mesh"
+
+    // Channel behaviour is immutable after creation. Never overwrite OS user choices.
+    fun delivery(context: Context, base: String, sound: Boolean, vibration: Boolean): String {
+        if (sound && vibration) return base
+        val id = "${base}_${sound}_$vibration"
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val critical = base == CRITICAL
+        val label = if (critical) "Critical" else "Warning"
+        val mode = if (sound) "sound only" else if (vibration) "vibrate only" else "silent"
+        manager.createNotificationChannel(NotificationChannel(id, "$label ($mode)",
+            if (critical) NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_DEFAULT).apply {
+            if (!sound) setSound(null, null)
+            enableVibration(vibration)
+        })
+        return id
+    }
 
     fun createAll(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

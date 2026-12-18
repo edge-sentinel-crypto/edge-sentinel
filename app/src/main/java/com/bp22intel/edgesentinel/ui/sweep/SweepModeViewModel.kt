@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,41 +10,33 @@
 
 package com.bp22intel.edgesentinel.ui.sweep
 
-import com.bp22intel.edgesentinel.ui.utils.TimeFormatUtils
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bp22intel.edgesentinel.detection.geo.HeatMapPoint
 import com.bp22intel.edgesentinel.detection.geo.ThreatGeolocation
-import com.bp22intel.edgesentinel.export.AlertExporter
-import com.bp22intel.edgesentinel.mesh.CooperativeLocalizationManager
 import com.bp22intel.edgesentinel.mesh.CooperativeObservation
-import com.bp22intel.edgesentinel.mesh.CooperativeTrilateration
-import com.bp22intel.edgesentinel.mesh.MeshUiState
-import com.bp22intel.edgesentinel.mesh.MeshViewModel
+import com.bp22intel.edgesentinel.sensor.ReceiverFix
+import com.bp22intel.edgesentinel.ui.utils.TimeFormatUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import javax.inject.Inject
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
  * Sweep state for the full-screen tactical sweep mode.
@@ -81,6 +73,7 @@ enum class PeerStatus {
  * A suspicious tower target tracked during the sweep.
  */
 data class SweepTarget(
+    val identity: String,
     val cid: Long,
     val mcc: Int,
     val mnc: Int,
@@ -121,8 +114,7 @@ data class SweepMarker(
  */
 data class SweepUiState(
     val sweep: SweepState = SweepState(),
-    val userLat: Double = 0.0,
-    val userLng: Double = 0.0,
+    val receiver: ReceiverFix? = null,
     val userHeading: Float = 0f,
     val peers: List<SweepPeer> = emptyList(),
     val targets: List<SweepTarget> = emptyList(),
@@ -131,12 +123,15 @@ data class SweepUiState(
     val cooperativeEnabled: Boolean = false,
     val flashObservationDeviceId: String? = null,
     val targetLocatedCid: Long? = null
-)
+) {
+    val userLat get() = receiver?.latitude ?: Double.NaN
+    val userLng get() = receiver?.longitude ?: Double.NaN
+}
 
 @HiltViewModel
 class SweepModeViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val alertExporter: AlertExporter,
+    val session: com.bp22intel.edgesentinel.mesh.MeshSessionController,
     private val threatGeolocation: ThreatGeolocation
 ) : ViewModel() {
 
@@ -146,11 +141,6 @@ class SweepModeViewModel @Inject constructor(
     private var timerJob: Job? = null
     private var updateJob: Job? = null
     private var sweepStartTime: Long = 0L
-
-    /** External references set by the screen after composition. */
-    private var meshUiStateProvider: (() -> MeshUiState)? = null
-    private var cooperativeEnabledProvider: (() -> Boolean)? = null
-    private var userLocationProvider: (() -> Pair<Double, Double>)? = null
 
     /**
      * Flattened heat map points (local + peer) for sweep map overlay.
@@ -167,7 +157,7 @@ class SweepModeViewModel @Inject constructor(
         }
 
     // Track previously known accuracy per CID to detect improvements
-    private val previousAccuracy = mutableMapOf<Long, Double>()
+    private val previousAccuracy = mutableMapOf<String, Double>()
 
     // Sweep history for report
     private val sweepHistory = mutableListOf<SweepTarget>()
@@ -179,26 +169,22 @@ class SweepModeViewModel @Inject constructor(
         timeZone = TimeZone.getDefault()
     }
 
-    /**
-     * Bind external state providers. Called from the composable to bridge
-     * MeshViewModel data into SweepMode without a direct Hilt dependency.
-     */
-    fun bindProviders(
-        meshUiState: () -> MeshUiState,
-        cooperativeEnabled: () -> Boolean,
-        userLocation: () -> Pair<Double, Double>
-    ) {
-        meshUiStateProvider = meshUiState
-        cooperativeEnabledProvider = cooperativeEnabled
-        userLocationProvider = userLocation
+    init {
+        viewModelScope.launch {
+            session.uiState.collect { state ->
+                if (!state.isActive) { stopSweep(); _uiState.value = SweepUiState() }
+                else if (!_uiState.value.sweep.isActive) startSweep()
+                else refreshFromMesh()
+            }
+        }
     }
 
     fun startSweep() {
-        if (_uiState.value.sweep.isActive) return
-
+        if (_uiState.value.sweep.isActive || !session.uiState.value.isActive) return
         sweepStartTime = System.currentTimeMillis()
         previousAccuracy.clear()
         sweepHistory.clear()
+        refreshFromMesh()
 
         _uiState.update {
             it.copy(
@@ -257,10 +243,12 @@ class SweepModeViewModel @Inject constructor(
      * Drop a pin marker at the user's current position.
      */
     fun markLocation(note: String) {
-        val state = _uiState.value
+        if (!_uiState.value.sweep.isActive || _uiState.value.sweep.isPaused || session.uiState.value.connectedPeerCount == 0) return
+        val fix = session.location() ?: return
+        if (!com.bp22intel.edgesentinel.ui.map.isValidCoordinate(fix.latitude, fix.longitude)) return
         val marker = SweepMarker(
-            lat = state.userLat,
-            lng = state.userLng,
+            lat = fix.latitude,
+            lng = fix.longitude,
             note = note,
             timestamp = System.currentTimeMillis()
         )
@@ -282,12 +270,12 @@ class SweepModeViewModel @Inject constructor(
     }
 
     /**
-     * Refresh sweep state from MeshViewModel + cooperative data.
+     * Refresh sweep state from the shared mesh session and cooperative observations.
      */
     private fun refreshFromMesh() {
-        val meshState = meshUiStateProvider?.invoke() ?: return
-        val coopEnabled = cooperativeEnabledProvider?.invoke() ?: false
-        val (userLat, userLng) = userLocationProvider?.invoke() ?: Pair(0.0, 0.0)
+        val meshState = session.uiState.value
+        val coopEnabled = session.enabled.value
+        val fix = session.location()
 
         val trilaterations = meshState.cooperativeMode.trilaterations
         val discoveredPeers = meshState.discoveredPeers
@@ -298,15 +286,15 @@ class SweepModeViewModel @Inject constructor(
             .mapIndexed { index, peer ->
                 val peerLabel = "Peer ${('A' + index).toChar()}"
                 val isContributing = trilaterations.any { trilat ->
-                    trilat.observations.any { obs -> obs.deviceId == peer.deviceAddress.takeLast(8) }
+                    trilat.observations.any { obs -> obs.deviceId == peer.deviceAddress }
                 }
                 val isRecent = (System.currentTimeMillis() - peer.lastSeen) < 60_000
 
                 SweepPeer(
                     deviceId = peer.deviceAddress,
                     displayLabel = peer.deviceName ?: peerLabel,
-                    latCoarse = 0.0, // Peers don't share exact position to us
-                    lngCoarse = 0.0,
+                    latCoarse = Double.NaN,
+                    lngCoarse = Double.NaN,
                     lastSeen = peer.lastSeen,
                     status = when {
                         !isRecent -> PeerStatus.OUT_OF_RANGE
@@ -321,6 +309,7 @@ class SweepModeViewModel @Inject constructor(
         val targets = trilaterations.map { trilat ->
             val firstObs = trilat.observations.minByOrNull { it.timestamp }
             SweepTarget(
+                identity = trilat.identity.key,
                 cid = trilat.cellId,
                 mcc = firstObs?.mcc ?: 0,
                 mnc = firstObs?.mnc ?: 0,
@@ -340,12 +329,12 @@ class SweepModeViewModel @Inject constructor(
         // Detect accuracy improvements → trigger haptic + toast
         var newlyLocatedCid: Long? = null
         targets.forEach { target ->
-            val prevAcc = previousAccuracy[target.cid]
+            val prevAcc = previousAccuracy[target.identity]
             if (target.accuracyMeters != null) {
                 if (prevAcc != null && prevAcc > 200.0 && target.accuracyMeters <= 200.0) {
                     newlyLocatedCid = target.cid
                 }
-                previousAccuracy[target.cid] = target.accuracyMeters
+                previousAccuracy[target.identity] = target.accuracyMeters
             }
         }
 
@@ -365,8 +354,7 @@ class SweepModeViewModel @Inject constructor(
 
         _uiState.update {
             it.copy(
-                userLat = userLat,
-                userLng = userLng,
+                receiver = fix,
                 peers = peers,
                 targets = targets,
                 meshActive = meshState.isActive,
@@ -392,30 +380,16 @@ class SweepModeViewModel @Inject constructor(
             appendLine("Duration: $duration")
             appendLine("Devices: ${state.peers.size + 1} (You${state.peers.joinToString("") { ", ${it.displayLabel}" }})")
 
-            // Estimate coverage area from peer spread
-            val allLats = state.targets.mapNotNull { it.estimatedLat } +
-                listOf(state.userLat)
-            val allLngs = state.targets.mapNotNull { it.estimatedLng } +
-                listOf(state.userLng)
-            if (allLats.size > 1) {
-                val latSpread = (allLats.max() - allLats.min()) * 111.0 // km
-                val lngSpread = (allLngs.max() - allLngs.min()) * 85.0 // km at ~30° lat
-                val areaSqKm = latSpread * lngSpread
-                appendLine("Coverage Area: ~${"%.2f".format(areaSqKm)} km²")
-            }
-            appendLine()
-
-            if (state.targets.isEmpty()) {
-                appendLine("NO TARGETS DETECTED")
-                appendLine("The sweep area appears clear of suspicious cellular infrastructure.")
+            if (state.targets.isEmpty() || !state.meshActive) {
+                appendLine("No current cooperative coverage. No negative finding can be inferred.")
             } else {
-                appendLine("TARGETS LOCATED:")
+                appendLine("OBSERVED TARGETS (uncalibrated):")
                 state.targets.forEachIndexed { index, target ->
                     appendLine()
                     appendLine("${index + 1}. CID ${target.cid} (MCC ${target.mcc}/MNC ${target.mnc})")
                     if (target.hasEstimate) {
-                        appendLine("   Estimated Position: ${"%.4f".format(target.estimatedLat)}°N, ${"%.4f".format(target.estimatedLng)}°W")
-                        appendLine("   Accuracy: ±${target.accuracyMeters?.toInt()}m")
+                        appendLine("   Estimated Position: ${"%.4f".format(target.estimatedLat)}°, ${"%.4f".format(target.estimatedLng)}°")
+                        appendLine("   Accuracy: uncalibrated")
                     } else {
                         appendLine("   Position: Insufficient data for estimate")
                     }
@@ -429,7 +403,7 @@ class SweepModeViewModel @Inject constructor(
                 appendLine()
                 appendLine("MARKED LOCATIONS:")
                 state.markers.forEachIndexed { index, marker ->
-                    appendLine("${index + 1}. ${"%.4f".format(marker.lat)}°N, ${"%.4f".format(marker.lng)}°W — ${marker.note}")
+                    appendLine("${index + 1}. ${"%.4f".format(marker.lat)}°, ${"%.4f".format(marker.lng)}° - ${marker.note}")
                     appendLine("   Marked at: ${timeOnlyFormat.format(Date(marker.timestamp))}")
                 }
             }
@@ -456,6 +430,7 @@ class SweepModeViewModel @Inject constructor(
      * Generate report and return a Share intent.
      */
     fun shareSweepReport(): Intent {
+        refreshFromMesh()
         val report = generateSweepReport()
         val fileName = "edge_sentinel_sweep_${
             SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -479,7 +454,7 @@ class SweepModeViewModel @Inject constructor(
         }
     }
 
-    // formatDuration removed — use TimeFormatUtils.formatDurationClock()
+    // formatDuration removed - use TimeFormatUtils.formatDurationClock()
 
     override fun onCleared() {
         stopSweep()

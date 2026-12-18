@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -16,7 +16,7 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 
 /**
- * User feedback on an alert — drives the false-positive learning system.
+ * User feedback on an alert - drives the false-positive learning system.
  *
  * Each row captures the user's assessment of an alert together with enough
  * context (tower identity, location, signal) to let [FalsePositiveFilter]
@@ -25,6 +25,7 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "alert_feedback",
     indices = [
+        Index(value = ["target_key"]),
         Index(name = "index_alert_feedback_alert_id", value = ["alert_id"]),
         Index(name = "index_alert_feedback_threat_type_cell_id_feedback", value = ["threat_type", "cell_id", "feedback"]),
         Index(name = "index_alert_feedback_threat_type_bssid_feedback", value = ["threat_type", "bssid", "feedback"]),
@@ -35,6 +36,7 @@ import androidx.room.PrimaryKey
 data class AlertFeedbackEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
+    @ColumnInfo(name = "target_key") val targetKey: String? = null,
 
     /** References the original alert's [AlertEntity.id]. */
     @ColumnInfo(name = "alert_id")

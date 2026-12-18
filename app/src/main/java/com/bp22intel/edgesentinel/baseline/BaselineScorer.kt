@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -17,7 +17,7 @@ import javax.inject.Singleton
 /**
  * Calculates anomaly scores by comparing current RF environment against a stored baseline.
  *
- * Returns per-category scores (0.0–1.0) and a composite score:
+ * Returns per-category scores (0.0-1.0) and a composite score:
  * - Missing expected towers: weighted by how consistently they appeared before
  * - New unknown towers: weighted by signal strength (close unknown = more suspicious)
  * - Signal strength deviation: weighted by magnitude
@@ -103,13 +103,13 @@ class BaselineScorer @Inject constructor() {
         current: List<CellTower>
     ): Double {
         if (expected.isEmpty()) return 0.0
-        val currentCids = current.map { it.cid }.toSet()
+        val currentCids = current.map { it.identity }.toSet()
         var weightedMissing = 0.0
         var totalWeight = 0.0
 
         for (tower in expected) {
             totalWeight += tower.appearanceRate
-            if (tower.cid !in currentCids) {
+            if (tower.identity !in currentCids) {
                 weightedMissing += tower.appearanceRate
             }
         }
@@ -126,8 +126,8 @@ class BaselineScorer @Inject constructor() {
         current: List<CellTower>
     ): Double {
         if (current.isEmpty()) return 0.0
-        val knownCids = expected.map { it.cid }.toSet()
-        val unknown = current.filter { it.cid !in knownCids }
+        val knownCids = expected.map { it.identity }.toSet()
+        val unknown = current.filter { it.identity !in knownCids }
 
         if (unknown.isEmpty()) return 0.0
 
@@ -148,12 +148,12 @@ class BaselineScorer @Inject constructor() {
         expected: List<ExpectedTower>,
         current: List<CellTower>
     ): Double {
-        val expectedMap = expected.associateBy { it.cid }
+        val expectedMap = expected.associateBy { it.identity }
         var totalDeviation = 0.0
         var matchedCount = 0
 
         for (tower in current) {
-            val exp = expectedMap[tower.cid] ?: continue
+            val exp = expectedMap[tower.identity] ?: continue
             matchedCount++
             val deviation = when {
                 tower.signalStrength > exp.signalMax ->
@@ -231,18 +231,18 @@ class BaselineScorer @Inject constructor() {
     }
 
     private fun findMissingTowers(expected: List<ExpectedTower>, current: List<CellTower>): List<ExpectedTower> {
-        val currentCids = current.map { it.cid }.toSet()
-        return expected.filter { it.cid !in currentCids && it.appearanceRate > 0.5 }
+        val currentCids = current.map { it.identity }.toSet()
+        return expected.filter { it.identity !in currentCids && it.appearanceRate > 0.5 }
     }
 
     private fun findUnknownTowers(expected: List<ExpectedTower>, current: List<CellTower>): List<CellTower> {
-        val knownCids = expected.map { it.cid }.toSet()
-        return current.filter { it.cid !in knownCids }
+        val knownCids = expected.map { it.identity }.toSet()
+        return current.filter { it.identity !in knownCids }
     }
 }
 
 /**
- * Observed WiFi AP during a scan (not persisted — used for live comparison).
+ * Observed WiFi AP during a scan (not persisted - used for live comparison).
  */
 data class ObservedWifiAp(
     val bssid: String,

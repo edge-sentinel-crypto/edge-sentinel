@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -70,11 +70,12 @@ fun CellInfoCardWithVerification(
     var knownTowerEntity by remember { mutableStateOf<KnownTowerEntity?>(null) }
     var showTowerLocationSheet by remember { mutableStateOf(false) }
 
-    LaunchedEffect(cellTower.cid, cellTower.lacTac, cellTower.mcc, cellTower.mnc) {
+    LaunchedEffect(cellTower.identity) {
         verificationResult = viewModel.towerVerifier.verifyTower(
             mcc = cellTower.mcc,
             mnc = cellTower.mnc,
             lac = cellTower.lacTac,
+            radio = cellTower.radio,
             cid = cellTower.cid,
             observedLat = cellTower.latitude,
             observedLng = cellTower.longitude
@@ -84,6 +85,7 @@ fun CellInfoCardWithVerification(
             mcc = cellTower.mcc,
             mnc = cellTower.mnc,
             lac = cellTower.lacTac,
+            radio = cellTower.radio,
             cid = cellTower.cid
         )
     }

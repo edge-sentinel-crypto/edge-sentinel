@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -108,11 +108,11 @@ fun CellInfoScreen(
 
         // Neighbor cells section
         item {
-            SectionHeader(title = "Neighbor Cells")
+            SectionHeader(title = "Other cells (last seen)")
         }
 
         val neighborCells = allKnownCells.filter { cell ->
-            currentCell?.let { serving -> cell.cid != serving.cid } ?: true
+            currentCell?.let { serving -> cell.identity != serving.identity } ?: true
         }.take(10)
 
         if (neighborCells.isEmpty()) {

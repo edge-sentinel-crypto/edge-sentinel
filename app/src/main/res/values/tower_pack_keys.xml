@@ -1,0 +1,4 @@
+<resources>
+    <!-- Build-time EC public key pins: key-id:base64-X509-SPKI. No untrusted manifest keys. -->
+    <string-array name="tower_pack_keys" translatable="false" />
+</resources>

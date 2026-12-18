@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,6 +10,9 @@
 
 package com.bp22intel.edgesentinel
 
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
+import com.bp22intel.edgesentinel.service.FieldPolicy
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -31,6 +34,17 @@ import dagger.hilt.android.AndroidEntryPoint
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
 
+    @javax.inject.Inject lateinit var monitoring: com.bp22intel.edgesentinel.service.MonitoringPolicy
+    override fun onResume() {
+        super.onResume()
+        monitoring.reconcile(visible = true)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (Manifest.permission.ACCESS_FINE_LOCATION in permissions) monitoring.reconcile(visible = true)
+    }
+
     private var pendingAlertId by mutableStateOf<Long?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -40,16 +54,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         // Auto-start monitoring if permissions are already granted
-        val hasLocation = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasLocation && !MonitoringService.isRunning.value &&
-            !MonitoringService.isAutoStartDisabled(this)
-        ) {
-            MonitoringService.start(this)
+        lifecycleScope.launch {
+            FieldPolicy.secure.collect { secure ->
+                if (secure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
         }
-
-        // Check if launched from a notification deep link
         pendingAlertId = parseAlertIdFromIntent(intent)
 
         setContent {

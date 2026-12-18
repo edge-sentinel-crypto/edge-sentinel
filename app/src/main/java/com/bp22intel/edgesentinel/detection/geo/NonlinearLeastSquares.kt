@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -58,7 +58,9 @@ object NonlinearLeastSquares {
         distances: DoubleArray
     ): TrilaterationResult? {
         val n = positions.size
-        if (n < 3 || distances.size != n) return null
+        if (n < 3 || distances.size != n || distances.any { !it.isFinite() || it <= 0 } ||
+            positions.any { it.size < 2 || it[0] !in -90.0..90.0 || it[1] !in -180.0..180.0 } ||
+            positions.distinctBy { it[0] to it[1] }.size != n) return null
 
         // Compute centroid as projection origin
         val centLat = positions.sumOf { it[0] } / n
@@ -84,7 +86,13 @@ object NonlinearLeastSquares {
         y /= wSum
 
         // Gauss-Newton iterations
-        repeat(MAX_ITERATIONS) {
+        // The spatial spread must have rank two independently of the initial guess.
+        val xx = anchorsX.sumOf { it * it }
+        val yy = anchorsY.sumOf { it * it }
+        val xy = anchorsX.indices.sumOf { anchorsX[it] * anchorsY[it] }
+        if (xx + yy < 1.0 || xx * yy - xy * xy <= 1e-5 * (xx + yy).pow(2)) return null
+        var converged = false
+        for (iteration in 0 until MAX_ITERATIONS) {
             // Compute residuals and Jacobian
             val residuals = DoubleArray(n)
             val jacobian = Array(n) { DoubleArray(2) }
@@ -111,7 +119,7 @@ object NonlinearLeastSquares {
 
             // Solve 2x2 system: (J^T J) delta = -J^T r
             val det = jtj00 * jtj11 - jtj01 * jtj01
-            if (abs(det) < 1e-12) return@repeat // degenerate
+            if (!det.isFinite() || det <= 1e-6 * (jtj00 + jtj11).pow(2)) return null
 
             val deltaX = -(jtj11 * jtr0 - jtj01 * jtr1) / det
             val deltaY = -(-jtj01 * jtr0 + jtj00 * jtr1) / det
@@ -121,7 +129,8 @@ object NonlinearLeastSquares {
 
             // Check convergence
             if (sqrt(deltaX * deltaX + deltaY * deltaY) < CONVERGENCE_THRESHOLD_M) {
-                return@repeat
+                converged = true
+                break
             }
         }
 
@@ -139,6 +148,7 @@ object NonlinearLeastSquares {
         }
         val rms = sqrt(rmsSum / n)
 
+        if (!converged || resultLat !in -90.0..90.0 || resultLng !in -180.0..180.0 || !rms.isFinite()) return null
         return TrilaterationResult(resultLat, resultLng, rms)
     }
 }

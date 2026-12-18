@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -107,7 +107,7 @@ data class TowerLocationInfo(
  * - Distance and bearing information
  *
  * Uses osmdroid with CartoDB Dark Matter tiles (same as the existing threat map).
- * All processing is LOCAL — no data ever leaves the device.
+ * Tower lookup is local. Map tiles follow the field privacy policy.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -385,8 +385,8 @@ private fun TowerMapView(
             setMultiTouchControls(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             setBackgroundColor(0xFF1a1a2e.toInt())
-            minZoomLevel = 3.0
-            maxZoomLevel = 19.0
+
+
         }
     }
 
@@ -541,7 +541,7 @@ private fun createTowerBitmap(sizePx: Int): Bitmap {
     return bitmap
 }
 
-/** Blue user-position dot bitmap — matches ThreatMapView user marker. */
+/** Blue user-position dot bitmap - matches ThreatMapView user marker. */
 private fun createUserDotBitmap(sizePx: Int): Bitmap {
     val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)

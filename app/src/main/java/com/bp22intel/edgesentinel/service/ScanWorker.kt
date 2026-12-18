@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -41,15 +41,9 @@ import java.util.concurrent.TimeUnit
 class ScanWorker @AssistedInject constructor(
     @Assisted appContext: Context,
     @Assisted workerParams: WorkerParameters,
-    private val cellInfoCollector: CellInfoCollector,
-    private val threatDetectionEngine: ThreatDetectionEngine,
-    private val cellRepository: CellRepository,
-    private val alertRepository: AlertRepository,
-    private val scanRepository: ScanRepository,
-    private val towerPositionTracker: com.bp22intel.edgesentinel.detection.geo.TowerPositionTracker,
-    private val settingsDataStore: DataStore<Preferences>,
-    private val motionDetector: MotionDetector,
-    private val falsePositiveFilter: FalsePositiveFilter
+    private val policy: MonitoringPolicy,
+    private val timeline: DiagnosticTimeline,
+    private val runner: ScanRunner
 ) : CoroutineWorker(appContext, workerParams) {
 
     companion object {
@@ -93,123 +87,14 @@ class ScanWorker @AssistedInject constructor(
     }
 
     override suspend fun doWork(): Result {
-        // Skip if the foreground MonitoringService is already running —
-        // it handles scanning on its own schedule.
-        if (MonitoringService.isRunning.value ||
-            com.bp22intel.edgesentinel.data.WipeInProgress.isActive) {
+        if (!policy.allowed() || MonitoringService.isRunning.value || !policy.permitted()) {
+            timeline.record(Diagnostic.WORKER_SKIPPED)
             return Result.success()
         }
-
-        val startTime = System.currentTimeMillis()
-
         return try {
-            val currentCells = cellInfoCollector.getCurrentCellInfo()
-            val history = cellRepository.getAllCells().first()
-
-            // Save observed cells
-            for (cell in currentCells) {
-                cellRepository.insertOrUpdateCell(cell)
-            }
-
-            // Feed towers into continuous position tracker
-            val userLocation = try {
-                val locMgr = applicationContext.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
-                @Suppress("MissingPermission")
-                locMgr.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
-                    ?: locMgr.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
-            } catch (_: Exception) { null }
-
-            if (userLocation != null) {
-                towerPositionTracker.processScanResults(
-                    cells = currentCells,
-                    userLat = userLocation.latitude,
-                    userLng = userLocation.longitude
-                )
-            }
-
-            // Run threat detection
-            val sensitivity = ScanThreatLevels.readSensitivity(settingsDataStore)
-            val motionKnown = motionDetector.motionState.value != MotionState.UNKNOWN
-            val outcome = threatDetectionEngine.runScanWithScore(
-                cells = currentCells,
-                history = history,
-                sensitivity = sensitivity,
-                latitude = userLocation?.latitude,
-                longitude = userLocation?.longitude,
-                isMoving = if (motionKnown) motionDetector.isMoving else null
-            )
-            val detectionResults = outcome.results
-
-            // Overall level comes from the ThreatScorer result.
-            val scanThreatLevel = ScanThreatLevels.overallLevel(outcome.scoringResult, detectionResults, sensitivity)
-
-            // Save scan result
-            val durationMs = System.currentTimeMillis() - startTime
-            val scanResult = ScanResult(
-                timestamp = startTime,
-                cellCount = currentCells.size,
-                threatLevel = scanThreatLevel,
-                durationMs = durationMs
-            )
-            scanRepository.insertScan(scanResult)
-
-            // Create alerts for suspicious or threatening results
-            for (result in detectionResults) {
-                val severity = ScanThreatLevels.alertSeverity(result.score, sensitivity)
-
-                if (severity == ThreatLevel.SUSPICIOUS || severity == ThreatLevel.THREAT) {
-                    val detailsObj = JSONObject()
-                    for ((key, value) in result.details) {
-                        detailsObj.put(key, value)
-                    }
-                    val alert = Alert(
-                        timestamp = startTime,
-                        threatType = result.threatType,
-                        severity = severity,
-                        confidence = result.confidence,
-                        summary = result.summary,
-                        detailsJson = detailsObj.toString(),
-                        cellId = currentCells.firstOrNull()?.id,
-                        acknowledged = false
-                    )
-
-                    val filterResult = falsePositiveFilter.evaluate(alert)
-                    if (filterResult.action == SuppressionAction.SUPPRESS) {
-                        continue
-                    }
-
-                    val finalAlert = if (filterResult.action == SuppressionAction.REDUCE) {
-                        val reducedSeverity = when (severity) {
-                            ThreatLevel.THREAT -> ThreatLevel.SUSPICIOUS
-                            else -> ThreatLevel.CLEAR
-                        }
-                        if (reducedSeverity == ThreatLevel.CLEAR) continue
-                        alert.copy(severity = reducedSeverity)
-                    } else {
-                        alert
-                    }
-
-                    alertRepository.insertAlert(finalAlert)
-                }
-            }
-
-            Result.success()
-        } catch (e: Exception) {
-            // Save a failed scan record
-            val durationMs = System.currentTimeMillis() - startTime
-            try {
-                scanRepository.insertScan(
-                    ScanResult(
-                        timestamp = startTime,
-                        cellCount = 0,
-                        threatLevel = ThreatLevel.CLEAR,
-                        durationMs = durationMs
-                    )
-                )
-            } catch (_: Exception) {
-                // Best effort
-            }
-            Result.retry()
-        }
+            if (runner.run(worker = true) == null && policy.allowed() && !MonitoringService.isRunning.value)
+                Result.retry() else Result.success()
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { Result.retry() }
     }
 }

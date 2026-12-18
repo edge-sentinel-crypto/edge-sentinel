@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,6 +10,8 @@
 
 package com.bp22intel.edgesentinel.ui.settings
 
+import com.bp22intel.edgesentinel.service.*
+import com.bp22intel.edgesentinel.ui.map.OfflineMbtilesManager
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
@@ -39,24 +41,32 @@ import javax.inject.Inject
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
+    val monitoring: MonitoringPolicy,
+    val timeline: DiagnosticTimeline,
+    private val mesh: com.bp22intel.edgesentinel.mesh.MeshSessionController,
     private val dataStore: DataStore<Preferences>,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
 
     companion object {
-        private val KEY_MONITORING_ENABLED = booleanPreferencesKey("monitoring_enabled")
         private val KEY_DETECTION_SENSITIVITY = stringPreferencesKey("detection_sensitivity")
         private val KEY_NOTIFICATION_SOUND = booleanPreferencesKey("notification_sound")
         private val KEY_NOTIFICATION_VIBRATION = booleanPreferencesKey("notification_vibration")
-        private val KEY_DEMO_MODE = booleanPreferencesKey("demo_mode")
         private val KEY_ADVANCED_MODE = booleanPreferencesKey("advanced_mode")
         private val KEY_ALERT_RETENTION_DAYS = intPreferencesKey("alert_retention_days")
         private val KEY_COOPERATIVE_LOCALIZATION = booleanPreferencesKey("cooperative_localization_enabled")
     }
 
-    val isMonitoringEnabled: StateFlow<Boolean> = dataStore.data
-        .map { prefs -> prefs[KEY_MONITORING_ENABLED] ?: false }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    val isMonitoringEnabled = monitoring.enabled.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+    val message = MutableStateFlow<String?>(null)
+    fun importTiles(uri: android.net.Uri) {
+        viewModelScope.launch {
+            message.value = "Checking raster archive..."
+            try { OfflineMbtilesManager.install(context, uri); message.value = "Offline map installed." }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { message.value = "Map import failed. Check storage, bounds and raster MBTiles format." }
+        }
+    }
 
     val detectionSensitivity: StateFlow<DetectionSensitivity> = dataStore.data
         .map { prefs ->
@@ -77,10 +87,6 @@ class SettingsViewModel @Inject constructor(
         .map { prefs -> prefs[KEY_NOTIFICATION_VIBRATION] ?: true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
-    val isDemoMode: StateFlow<Boolean> = dataStore.data
-        .map { prefs -> prefs[KEY_DEMO_MODE] ?: false }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
-
     val isAdvancedMode: StateFlow<Boolean> = dataStore.data
         .map { prefs -> prefs[KEY_ADVANCED_MODE] ?: false }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
@@ -90,8 +96,8 @@ class SettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 7)
 
     val isCooperativeLocalization: StateFlow<Boolean> = dataStore.data
-        .map { prefs -> prefs[KEY_COOPERATIVE_LOCALIZATION] ?: true }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
+        .map { prefs -> prefs[KEY_COOPERATIVE_LOCALIZATION] ?: false }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private val _isRooted = MutableStateFlow(false)
     val isRooted: StateFlow<Boolean> = _isRooted.asStateFlow()
@@ -102,13 +108,7 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun setMonitoringEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            dataStore.edit { prefs -> prefs[KEY_MONITORING_ENABLED] = enabled }
-            // N4: an explicit user choice in Settings controls auto-start again.
-            com.bp22intel.edgesentinel.service.MonitoringService.setAutoStartDisabled(context, !enabled)
-        }
-    }
+    fun setMonitoringEnabled(enabled: Boolean) { monitoring.set(enabled) }
 
     fun setDetectionSensitivity(sensitivity: DetectionSensitivity) {
         viewModelScope.launch {
@@ -128,12 +128,6 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun setDemoMode(enabled: Boolean) {
-        viewModelScope.launch {
-            dataStore.edit { prefs -> prefs[KEY_DEMO_MODE] = enabled }
-        }
-    }
-
     fun setAdvancedMode(enabled: Boolean) {
         if (!_isRooted.value) return
         viewModelScope.launch {
@@ -148,26 +142,21 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun setCooperativeLocalization(enabled: Boolean) {
+        if (!enabled) mesh.stop()
         viewModelScope.launch {
             dataStore.edit { prefs -> prefs[KEY_COOPERATIVE_LOCALIZATION] = enabled }
         }
     }
 
-    fun exportLogs(context: Context) {
+    fun exportLogs(context: Context, preview: String) {
         viewModelScope.launch {
             try {
                 val uri = withContext(Dispatchers.IO) {
                     val logDir = File(context.cacheDir, "logs")
                     logDir.mkdirs()
                     val logFile = File(logDir, "edge_sentinel_log_${System.currentTimeMillis()}.txt")
-                    logFile.writeText(
-                        "Edge Sentinel Log Export\n" +
-                            "Timestamp: ${System.currentTimeMillis()}\n" +
-                            "App Version: ${BuildConfig.VERSION_NAME}\n" +
-                            "Device: ${android.os.Build.MODEL}\n" +
-                            "Android: ${android.os.Build.VERSION.RELEASE}\n"
-                    )
-
+                    logFile.writeText(preview)
+                    check(logFile.readText() == preview)
                     FileProvider.getUriForFile(
                         context,
                         "${context.packageName}.fileprovider",
@@ -181,9 +170,9 @@ class SettingsViewModel @Inject constructor(
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 context.startActivity(Intent.createChooser(shareIntent, "Export Logs"))
-            } catch (_: Exception) {
-                // Handle export failure silently
-            }
+                message.value = "Opened the share chooser. Delivery is not confirmed."
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { message.value = "Could not write or share diagnostic events." }
         }
     }
 

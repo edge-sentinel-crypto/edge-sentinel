@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -189,7 +189,7 @@ fun AlertDetailScreen(
                 // 7. Timestamp + duration
                 TimestampCard(alert = alert)
 
-                // 8. Location map — live-updating tower position from continuous tracker
+                // 8. Location map - live-updating tower position from continuous tracker
                 AlertLocationMapSection(
                     alert = alert,
                     towerLat = uiState.towerLatitude,
@@ -366,19 +366,19 @@ private fun AnalysisCard(analysis: AlertAnalysis) {
                     Triple(
                         "Take action",
                         StatusThreat,
-                        "High confidence detection with significant risk — review and respond."
+                        "High confidence detection with significant risk - review and respond."
                     )
                 analysis.riskLevel == RiskLevel.MEDIUM ->
                     Triple(
                         "Worth monitoring",
                         StatusSuspicious,
-                        "Something unusual but not yet confirmed — keep an eye on it."
+                        "Something unusual but not yet confirmed - keep an eye on it."
                     )
                 else ->
                     Triple(
                         "No action needed",
                         StatusClear,
-                        "Low risk detection — likely normal network behavior."
+                        "Low risk detection - likely normal network behavior."
                     )
             }
             Row(
@@ -754,12 +754,12 @@ private fun FeedbackSection(
             }
 
             if (feedbackGiven == null) {
-                // ── No feedback yet — show the four buttons ───────────
+                // ── No feedback yet - show the four buttons ───────────
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // "False Alarm" (was "Not a Threat") — outlined
+                    // "False Alarm" (was "Not a Threat") - outlined
                     OutlinedButton(
                         onClick = { onFeedback("FALSE_POSITIVE") },
                         modifier = Modifier.weight(1f)
@@ -787,7 +787,7 @@ private fun FeedbackSection(
                         }
                     }
 
-                    // "Real Threat" — filled red
+                    // "Real Threat" - filled red
                     Button(
                         onClick = { onFeedback("CONFIRMED_THREAT") },
                         modifier = Modifier.weight(1f),
@@ -877,7 +877,7 @@ private fun FeedbackSection(
                     }
                 }
             } else {
-                // ── Feedback already given — show what they chose ──────
+                // ── Feedback already given - show what they chose ──────
                 val (label, color) = when (feedbackGiven) {
                     "FALSE_POSITIVE" -> "Marked as False Alarm" to StatusClear
                     "CONFIRMED_THREAT" -> "Confirmed as Real Threat" to StatusThreat
@@ -990,22 +990,6 @@ private fun AlertLocationMapSection(
         ?: details.optDouble("towerLongitude", Double.NaN).takeIf { !it.isNaN() }
 
     if (lat == null || lng == null) {
-        // Tower not in DB — fall back to user's GPS location as approximate tower position
-        val fallbackLat = details.optDouble("userLatitude", Double.NaN).takeIf { !it.isNaN() }
-            ?: currentUserLat
-        val fallbackLng = details.optDouble("userLongitude", Double.NaN).takeIf { !it.isNaN() }
-            ?: currentUserLon
-        if (fallbackLat != null && fallbackLng != null) {
-            val cidStr = details.optString("cellId", details.optString("cid", ""))
-            AlertLocationMap(
-                latitude = fallbackLat,
-                longitude = fallbackLng,
-                accuracyM = 500.0,
-                label = if (cidStr.isNotEmpty()) "Approximate — CID $cidStr (not in tower DB)" else "Approximate Location"
-            )
-            return
-        }
-        // No location data at all — show placeholder
         Card(
             colors = CardDefaults.cardColors(containerColor = Surface),
             shape = MaterialTheme.shapes.medium
@@ -1024,7 +1008,7 @@ private fun AlertLocationMapSection(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Location unavailable. Tower not in database and no GPS data recorded with this alert.",
+                    text = "Tower location unknown. A receiver fix is not a tower position.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
@@ -1034,7 +1018,7 @@ private fun AlertLocationMapSection(
         return
     }
 
-    // User location (if stored with the alert, or current live position)
+    // Only the recorded receiver position, never the current phone location.
     val userLat = currentUserLat
         ?: details.optDouble("userLatitude", Double.NaN).takeIf { !it.isNaN() }
     val userLng = currentUserLon
@@ -1053,7 +1037,7 @@ private fun AlertLocationMapSection(
 
     val cid = details.optString("cellId", details.optString("cid", ""))
     val label = if (cid.isNotEmpty()) {
-        "${threatTypeLabel(alert.threatType)} — CID $cid"
+        "${threatTypeLabel(alert.threatType)} - CID $cid"
     } else {
         threatTypeLabel(alert.threatType)
     }

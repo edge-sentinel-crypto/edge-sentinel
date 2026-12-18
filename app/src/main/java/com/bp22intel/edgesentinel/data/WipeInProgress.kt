@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -28,6 +28,46 @@ class WipeInProgressException : IllegalStateException("Database access blocked: 
  */
 object WipeInProgress {
     @Volatile private var active = false
+    @Volatile private var trip = false
+
+    @Synchronized fun beginTrip(): Boolean {
+        if (active) return false
+        trip = true
+        begin()
+        return true
+    }
+
+    @Synchronized fun endTrip() {
+        if (trip) { trip = false; abort() }
+    }
+
+    val panicActive get() = active && !trip
+
+    @Synchronized fun claimPanic(): Boolean {
+        if (active) return false
+        begin()
+        return true
+    }
+
+    // Count Room's own DAO transactions, including direct callers outside repositories.
+    // An admitted transaction must be allowed to reach endTransaction during a drain.
+    private val admitted = ThreadLocal<Boolean>()
+    private val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+    val roomExecutor = java.util.concurrent.Executor { command ->
+        inFlight.incrementAndGet()
+        val allowed = !active
+        try {
+            pool.execute {
+                admitted.set(allowed)
+                try { command.run() } finally { admitted.remove(); inFlight.decrementAndGet() }
+            }
+        } catch (e: RuntimeException) {
+            inFlight.decrementAndGet()
+            throw e
+        }
+    }
+
+
     private val inFlight = AtomicInteger(0)
     @Volatile private var previousHandler: Thread.UncaughtExceptionHandler? = null
     @Volatile private var handlerInstalled = false
@@ -47,6 +87,7 @@ object WipeInProgress {
      */
     @Synchronized
     fun abort() {
+        trip = false
         active = false
         restoreUncaughtHandler()
     }
@@ -61,7 +102,7 @@ object WipeInProgress {
 
     /** Throws [WipeInProgressException] when the gate is set. Used by [WipeGuardOpenHelper]. */
     fun checkNotActive() {
-        if (active) throw WipeInProgressException()
+        if (admitted.get() == false || (active && admitted.get() != true)) throw WipeInProgressException()
     }
 
     /** True when [t] (or a cause) is a [WipeInProgressException]. */

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -113,7 +113,9 @@ fun DashboardScreen(
     onNavigate: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val threatLevel by viewModel.currentThreatLevel.collectAsState()
+    val snapshot by viewModel.live.status.collectAsState()
+    val sensors by viewModel.live.sensors.collectAsState()
+    val issue by viewModel.message.collectAsState()
     val currentCell by viewModel.currentCell.collectAsState()
     val recentAlerts by viewModel.recentAlerts.collectAsState()
     val isMonitoring by viewModel.isMonitoring.collectAsState()
@@ -148,7 +150,20 @@ fun DashboardScreen(
             ) {
             // ── 1. Fused Threat Header (hero) with integrated monitoring status ──
             item {
-                FusedThreatHeader(
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${snapshot.status} | ${snapshot.coverageSummary} | ${snapshot.activeAlertCount} open",
+                        color = if (snapshot.status == "THREAT") StatusDangerous else TextPrimary,
+                        style = MaterialTheme.typography.titleMedium)
+                    if (snapshot.updatedAtMs > 0) Text("Updated " + java.text.DateFormat.getTimeInstance()
+                        .format(java.util.Date(snapshot.updatedAtMs)), color = TextSecondary)
+                    if (sensors.isNotEmpty()) Text(sensors.joinToString("  |  ") { "${it.sensor}: ${it.state}" },
+                        style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                    issue?.let { Text(it, color = StatusElevated) }
+                    TextButton(onClick = { viewModel.toggleMonitoring() }) {
+                        Text(if (isMonitoring) "Stop monitoring" else "Start monitoring")
+                    }
+                }
+                if (posture.level != FusedThreatLevel.CLEAR) FusedThreatHeader(
                     posture = posture,
                     isMonitoring = isMonitoring,
                     monitoringStartTime = monitoringStartTime
@@ -167,7 +182,7 @@ fun DashboardScreen(
             if (recentAlerts.isNotEmpty()) {
                 item {
                     SectionHeader(
-                        title = "Cellular Alerts (${recentAlerts.size})",
+                        title = "Cellular Alerts (${snapshot.activeAlertCount})",
                         actionText = if (recentAlerts.size > 3) "View All" else null,
                         onActionClick = { onNavigate("alerts") }
                     )
@@ -187,7 +202,7 @@ fun DashboardScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                "See all ${recentAlerts.size} alerts \u2192",
+                                "See all ${snapshot.activeAlertCount} alerts \u2192",
                                 color = AccentBlue
                             )
                         }
@@ -247,7 +262,7 @@ fun DashboardScreen(
                 )
             }
 
-            // ── 6. Details (collapsible — connected tower) ──
+            // ── 6. Details (collapsible - connected tower) ──
             item {
                 var detailsExpanded by remember { mutableStateOf(false) }
                 Card(
@@ -484,7 +499,7 @@ private fun FusedThreatHeader(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (cat.activeThreatCount > 0)
-                                    "${cat.activeThreatCount}" else "—",
+                                    "${cat.activeThreatCount}" else "-",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (cat.activeThreatCount > 0) color else TextSecondary,
                                 modifier = Modifier.width(20.dp),
@@ -624,7 +639,7 @@ private fun SituationAnalysisCard(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Header — always visible
+            // Header - always visible
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
@@ -661,7 +676,7 @@ private fun SituationAnalysisCard(
                 )
             }
 
-            // Summary — collapsed: 2 lines, expanded: full
+            // Summary - collapsed: 2 lines, expanded: full
             Text(
                 text = brief.summary,
                 style = MaterialTheme.typography.bodySmall,
@@ -689,7 +704,7 @@ private fun SituationAnalysisCard(
                 Column(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Top concerns — each one is a specific finding
+                    // Top concerns - each one is a specific finding
                     if (brief.topConcerns.isNotEmpty()) {
                         brief.topConcerns.forEachIndexed { index, concern ->
                             Row(
@@ -896,7 +911,7 @@ private fun DetectionLayerCards(
             }
             val statusText = when {
                 score.activeThreatCount > 0 -> "${score.activeThreatCount} threat${if (score.activeThreatCount != 1) "s" else ""}"
-                else -> "Clear"
+                else -> "No current findings"
             }
 
             Card(

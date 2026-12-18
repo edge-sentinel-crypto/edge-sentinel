@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,19 @@
  */
 
 package com.bp22intel.edgesentinel.detection.wifi
+
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.retryWhen
+import com.bp22intel.edgesentinel.sensor.*
 
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
@@ -58,11 +71,11 @@ enum class SecurityType(val label: String) {
 
     companion object {
         fun fromCapabilities(caps: String): SecurityType = when {
-            caps.contains("WPA3", ignoreCase = true) -> WPA3
-            caps.contains("WPA2", ignoreCase = true) -> WPA2
-            caps.contains("WPA", ignoreCase = true) -> WPA
-            caps.contains("WEP", ignoreCase = true) -> WEP
-            caps.contains("ESS") && !caps.contains("WPA") && !caps.contains("WEP") -> OPEN
+            caps.contains("SAE", true) || caps.contains("WPA3", true) || caps.contains("OWE", true) -> WPA3
+            caps.contains("RSN", true) || caps.contains("WPA2", true) -> WPA2
+            caps.contains("WPA", true) -> WPA
+            caps.contains("WEP", true) -> WEP
+            caps.trim().equals("[ESS]", true) || caps.trim().equals("[WPS][ESS]", true) -> OPEN
             else -> UNKNOWN
         }
     }
@@ -73,7 +86,10 @@ enum class SecurityType(val label: String) {
  */
 data class WifiScanSnapshot(
     val accessPoints: List<ObservedAp>,
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val priorHistory: List<WifiScanSnapshot> = emptyList(),
+    val disconnects: List<Long> = emptyList(),
+    val receiverFix: ReceiverFix? = null
 )
 
 /**
@@ -83,14 +99,18 @@ data class WifiScanSnapshot(
  * [BroadcastReceiver] on older devices. Triggers periodic scans and emits
  * results as a [StateFlow].
  *
- * All processing is LOCAL — no data ever leaves the device.
+ * All processing is LOCAL - no data ever leaves the device.
  */
 @Singleton
-class WifiMonitor @Inject constructor(
-    @ApplicationContext private val context: Context
-) {
-    private val wifiManager: WifiManager =
+class WifiMonitor internal constructor(private val context: Context, private val elapsedMicros: () -> Long) {
+    @Inject constructor(@ApplicationContext context: Context) : this(context, { SystemClock.elapsedRealtimeNanos() / 1000 })
+
+    private val wifiManager: WifiManager by lazy {
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    }
+
+    @Volatile var coverage = SensorCoverageState(SensorSource.WIFI, Coverage.DISABLED)
+        private set
 
     private val _latestScan = MutableStateFlow(WifiScanSnapshot(emptyList()))
     val latestScan: StateFlow<WifiScanSnapshot> = _latestScan.asStateFlow()
@@ -98,7 +118,7 @@ class WifiMonitor @Inject constructor(
     private val _isMonitoring = MutableStateFlow(false)
     val isMonitoring: StateFlow<Boolean> = _isMonitoring.asStateFlow()
 
-    /** Rolling history — keeps the last [MAX_HISTORY_SNAPSHOTS] scan snapshots. */
+    /** Rolling history - keeps the last [MAX_HISTORY_SNAPSHOTS] scan snapshots. */
     private val scanHistory = ConcurrentLinkedDeque<WifiScanSnapshot>()
 
     companion object {
@@ -127,10 +147,10 @@ class WifiMonitor @Inject constructor(
      *
      * @return `true` if a scan was actually triggered, `false` if throttled.
      */
-    fun forceRescan(): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - lastForceScanTimestamp < MIN_FORCE_RESCAN_INTERVAL_MS) {
-            return false // Throttled — too soon since last forced scan
+    @Synchronized fun forceRescan(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (lastForceScanTimestamp != 0L && now - lastForceScanTimestamp < MIN_FORCE_RESCAN_INTERVAL_MS) {
+            return false // Throttled - too soon since last forced scan
         }
         lastForceScanTimestamp = now
         @Suppress("DEPRECATION")
@@ -140,6 +160,27 @@ class WifiMonitor @Inject constructor(
     /**
      * Returns an immutable view of the scan history (most recent last).
      */
+    private val platformStamps = linkedMapOf<String, Long>()
+    private val disconnects = ArrayDeque<Long>()
+    private var floorMicros = 0L
+
+    @Synchronized fun resetHistory() {
+        scanHistory.clear()
+        floorMicros = elapsedMicros()
+        coverage = SensorCoverageState(SensorSource.WIFI, if (_isMonitoring.value) Coverage.UNAVAILABLE else Coverage.DISABLED)
+        platformStamps.clear()
+        disconnects.clear()
+        _latestScan.value = WifiScanSnapshot(emptyList())
+    }
+
+    @Synchronized private fun recordLoss() {
+        if (!wifiManager.isWifiEnabled) return
+        val now = System.currentTimeMillis()
+        if (now - (disconnects.lastOrNull() ?: 0L) < 1000) return
+        disconnects.addLast(now)
+        if (disconnects.size > 32) disconnects.removeFirst()
+    }
+
     fun getHistory(): List<WifiScanSnapshot> = scanHistory.toList()
 
     /**
@@ -150,97 +191,153 @@ class WifiMonitor @Inject constructor(
             .distinctBy { it.bssid }
 
     /**
-     * Emits WiFi scan results as a cold [Flow].
+     * Shares one callback registration while any subscriber is active.
      *
      * On API 30+ registers a [WifiManager.ScanResultsCallback]; on older devices
      * listens for [WifiManager.SCAN_RESULTS_AVAILABLE_ACTION] broadcasts. In both
-     * cases a periodic scan is kicked off every [SCAN_INTERVAL_MS].
+     * cases active scan requests respect the selected power profile.
      */
-    fun scanFlow(): Flow<WifiScanSnapshot> = callbackFlow {
+    private val shared by lazy {
+        collectScans().retryWhen { error, _ ->
+            coverage = SensorCoverageState(SensorSource.WIFI,
+                if (error is SecurityException) Coverage.DENIED else Coverage.UNAVAILABLE)
+            delay(SCAN_INTERVAL_MS)
+            true
+        }.shareIn(CoroutineScope(SupervisorJob() + Dispatchers.Default), SharingStarted.WhileSubscribed(), 0)
+    }
+    fun scanFlow(): Flow<WifiScanSnapshot> = shared
+
+    private fun collectScans(): Flow<WifiScanSnapshot> = callbackFlow {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val handles = java.util.concurrent.ConcurrentHashMap.newKeySet<Network>()
+        var loss: kotlinx.coroutines.Job? = null
+        val listener = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { handles.add(network); loss?.cancel() }
+            override fun onLost(network: Network) {
+                if (handles.remove(network) && handles.isEmpty()) {
+                    loss = launch {
+                        delay(2500)
+                        if (handles.isEmpty()) recordLoss()
+                    }
+                }
+            }
+        }
+        val watching = runCatching {
+            cm.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(), listener)
+        }.isSuccess
+        fun release() {
+            if (watching) runCatching { cm.unregisterNetworkCallback(listener) }
+            _isMonitoring.value = false
+            coverage = SensorCoverageState(SensorSource.WIFI, Coverage.DISABLED)
+        }
         _isMonitoring.value = true
+        coverage = SensorCoverageState(SensorSource.WIFI, Coverage.UNAVAILABLE, "waiting for results")
 
         val processScanResults: () -> Unit = {
             @SuppressLint("MissingPermission") // Location permission checked at runtime; handled with SecurityException fallback
             val results = try {
                 wifiManager.scanResults.orEmpty()
             } catch (_: SecurityException) {
+                coverage = SensorCoverageState(SensorSource.WIFI, Coverage.DENIED)
                 emptyList()
             }
-            val snapshot = toSnapshot(results)
-            pushHistory(snapshot)
-            _latestScan.value = snapshot
-            trySend(snapshot)
+            accept(results)?.let { trySend(it) }
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val callback = object : WifiManager.ScanResultsCallback() {
-                override fun onScanResultsAvailable() {
-                    processScanResults()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val callback = object : WifiManager.ScanResultsCallback() {
+                    override fun onScanResultsAvailable() {
+                        processScanResults()
+                    }
+                }
+                val serial = java.util.concurrent.Executors.newSingleThreadExecutor()
+                try {
+                    wifiManager.registerScanResultsCallback(serial, callback)
+                } catch (error: RuntimeException) {
+                    serial.shutdownNow()
+                    throw error
+                }
+
+                // Periodic scan trigger
+                val scanJob = launch {
+                    while (isActive) {
+                        @Suppress("DEPRECATION")
+                        forceRescan()
+                        com.bp22intel.edgesentinel.service.FieldPolicy.waitForRadio(context, wifi = true)
+                    }
+                }
+
+                awaitClose {
+                    scanJob.cancel()
+                    try { wifiManager.unregisterScanResultsCallback(callback) } finally { serial.shutdownNow() }
+                }
+            } else {
+                // Fallback: BroadcastReceiver for API < 30
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        processScanResults()
+                    }
+                }
+                @Suppress("DEPRECATION")
+                context.registerReceiver(
+                    receiver,
+                    IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
+                )
+
+                val scanJob = launch {
+                    while (isActive) {
+                        @Suppress("DEPRECATION")
+                        forceRescan()
+                        com.bp22intel.edgesentinel.service.FieldPolicy.waitForRadio(context, wifi = true)
+                    }
+                }
+
+                awaitClose {
+                    scanJob.cancel()
+                    context.unregisterReceiver(receiver)
                 }
             }
-            wifiManager.registerScanResultsCallback(context.mainExecutor, callback)
-
-            // Periodic scan trigger
-            val scanJob = launch {
-                while (isActive) {
-                    @Suppress("DEPRECATION")
-                    wifiManager.startScan()
-                    delay(SCAN_INTERVAL_MS)
-                }
-            }
-
-            awaitClose {
-                scanJob.cancel()
-                wifiManager.unregisterScanResultsCallback(callback)
-                _isMonitoring.value = false
-            }
-        } else {
-            // Fallback: BroadcastReceiver for API < 30
-            val receiver = object : BroadcastReceiver() {
-                override fun onReceive(ctx: Context?, intent: Intent?) {
-                    processScanResults()
-                }
-            }
-            @Suppress("DEPRECATION")
-            context.registerReceiver(
-                receiver,
-                IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION)
-            )
-
-            val scanJob = launch {
-                while (isActive) {
-                    @Suppress("DEPRECATION")
-                    wifiManager.startScan()
-                    delay(SCAN_INTERVAL_MS)
-                }
-            }
-
-            awaitClose {
-                scanJob.cancel()
-                context.unregisterReceiver(receiver)
-                _isMonitoring.value = false
-            }
+        } finally {
+            release()
         }
     }
 
-    private fun toSnapshot(results: List<ScanResult>): WifiScanSnapshot {
-        val aps = results.map { sr ->
+    @Synchronized private fun accept(results: List<ScanResult>): WifiScanSnapshot? {
+        val elapsedUs = elapsedMicros()
+        val now = System.currentTimeMillis()
+        val aps = results.sortedByDescending { it.timestamp }.distinctBy { it.BSSID }.mapNotNull { sr ->
+            val age = elapsedUs - sr.timestamp
+            if (sr.timestamp <= floorMicros || age !in 0..60_000_000L ||
+                (platformStamps[sr.BSSID] ?: 0) >= sr.timestamp) return@mapNotNull null
+            platformStamps[sr.BSSID] = sr.timestamp
+            if (platformStamps.size > 4096) platformStamps.remove(platformStamps.keys.first())
             ObservedAp(
                 bssid = sr.BSSID,
                 ssid = sr.SSID.orEmpty(),
                 signalStrength = sr.level,
                 frequency = sr.frequency,
                 securityType = SecurityType.fromCapabilities(sr.capabilities),
-                capabilities = sr.capabilities
+                capabilities = sr.capabilities,
+                timestamp = now - age / 1000
             )
         }
-        return WifiScanSnapshot(aps)
+        if (aps.isEmpty()) return null
+        val ts = aps.maxOf { it.timestamp }
+        coverage = SensorCoverageState(SensorSource.WIFI, Coverage.ACTIVE, capturedAtMs = ts,
+            receivedElapsedMs = elapsedUs / 1000 - (now - ts))
+        val snapshot = WifiScanSnapshot(aps, ts, scanHistory.toList(), disconnects.toList(),
+            ReceiverFix.recent(context, ts))
+        recordSnapshot(snapshot)
+        return snapshot
     }
 
-    private fun pushHistory(snapshot: WifiScanSnapshot) {
-        scanHistory.addLast(snapshot)
+    @Synchronized internal fun recordSnapshot(snapshot: WifiScanSnapshot) {
+        // Strip receiver and prior history to keep each entry independent and bounded.
+        scanHistory.addLast(WifiScanSnapshot(snapshot.accessPoints, snapshot.timestamp))
         while (scanHistory.size > MAX_HISTORY_SNAPSHOTS) {
             scanHistory.pollFirst()
         }
+        _latestScan.value = snapshot
     }
 }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -53,10 +53,7 @@ class CellInfoViewModel @Inject constructor(
                     .take(20)
                 _networkTypeHistory.value = history
 
-                // Update current cell from repository if not already set
-                if (_currentCell.value == null && cells.isNotEmpty()) {
-                    _currentCell.value = cells.maxByOrNull { it.lastSeen }
-                }
+
             }
         }
     }
@@ -65,14 +62,14 @@ class CellInfoViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 val cells = cellInfoCollector.getCurrentCellInfo()
+                _currentCell.value = cells.singleOrNull { it.isRegistered }
                 if (cells.isNotEmpty()) {
-                    _currentCell.value = cells.first()
                     for (cell in cells) {
                         cellRepository.insertOrUpdateCell(cell)
                     }
                 }
             } catch (_: Exception) {
-                // Permission may not be granted yet
+                _currentCell.value = null
             }
         }
     }

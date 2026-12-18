@@ -5,8 +5,19 @@
 # For more details, see
 #   http://developer.android.com/guide/developing/tools/proguard.html
 
-# Keep Room entities and DAOs
--keep class com.bp22intel.edgesentinel.data.local.** { *; }
+# Room looks up the generated database implementation by name, not every DAO.
+-keepnames class com.bp22intel.edgesentinel.data.local.EdgeSentinelDatabase
+-keep class com.bp22intel.edgesentinel.data.local.EdgeSentinelDatabase_Impl { public <init>(); }
+
+# diag-helper exports JNI symbols using the exact bridge and method names.
+-keepclasseswithmembers,includedescriptorclasses class com.bp22intel.edgesentinel.diag.DiagBridge {
+    native <methods>;
+}
+
+# SQLCipher also supplies AAR consumer rules for its JNI callbacks and fields.
+-keepclasseswithmembernames,includedescriptorclasses class net.zetetic.database.** {
+    native <methods>;
+}
 
 # Keep Hilt generated classes
 -keep class dagger.hilt.** { *; }

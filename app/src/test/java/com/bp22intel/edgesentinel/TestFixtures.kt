@@ -14,7 +14,7 @@ fun cell(
     mcc: Int = 310,
     mnc: Int = 260
 ) = CellTower(
-    id = cid.toLong(), cid = cid, lacTac = lacTac, mcc = mcc, mnc = mnc,
+    id = cid.toLong(), cid = cid.toLong(), lacTac = lacTac, mcc = mcc, mnc = mnc,
     signalStrength = signal, networkType = type, latitude = null, longitude = null,
     firstSeen = lastSeen, lastSeen = lastSeen, timesSeen = 1, isRegistered = registered
 )

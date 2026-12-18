@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,6 +10,9 @@
 
 package com.bp22intel.edgesentinel.ui.settings
 
+import com.bp22intel.edgesentinel.service.*
+import com.bp22intel.edgesentinel.ui.map.OfflineMbtilesManager
+import androidx.compose.runtime.setValue
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -86,7 +89,27 @@ fun SettingsScreen(
     val detectionSensitivity by viewModel.detectionSensitivity.collectAsState()
     val notificationSound by viewModel.notificationSound.collectAsState()
     val notificationVibration by viewModel.notificationVibration.collectAsState()
-    val isDemoMode by viewModel.isDemoMode.collectAsState()
+    val quiet by FieldPolicy.quiet.collectAsState()
+    val redact by FieldPolicy.redact.collectAsState()
+    val secure by FieldPolicy.secure.collectAsState()
+    val profile by FieldPolicy.profile.collectAsState(FieldPolicy.effective())
+    val pack by OfflineMbtilesManager.pack.collectAsState()
+    val message by viewModel.message.collectAsState()
+    val issue by viewModel.monitoring.message.collectAsState()
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri -> uri?.let(viewModel::importTiles) }
+    var preview by remember { mutableStateOf<String?>(null) }
+    preview?.let { text ->
+        androidx.compose.material3.AlertDialog(onDismissRequest = { preview = null },
+            title = { Text("Share local diagnostic events?") },
+            text = { LazyColumn { item { Text(text) } } },
+            confirmButton = { TextButton(onClick = { preview = null; viewModel.exportLogs(context, text) }) { Text("Share") } },
+            dismissButton = { TextButton(onClick = { preview = null }) { Text("Cancel") } })
+    }
+    message?.let { text ->
+        androidx.compose.material3.AlertDialog(onDismissRequest = { viewModel.message.value = null },
+            text = { Text(text) }, confirmButton = { TextButton(onClick = { viewModel.message.value = null }) { Text("OK") } })
+    }
     val isAdvancedMode by viewModel.isAdvancedMode.collectAsState()
     val isRooted by viewModel.isRooted.collectAsState()
     val alertRetentionDays by viewModel.alertRetentionDays.collectAsState()
@@ -113,6 +136,35 @@ fun SettingsScreen(
             )
         }
 
+        issue?.let { item { Text(it, color = StatusDangerous) } }
+        item { SectionHeader(title = "Field Privacy") }
+        item { SettingsToggleItem("Network-Quiet Mode", "Stops network probes, online tiles and mesh exchange. Manual tower downloads are separate.", quiet,
+            { FieldPolicy.setQuiet(context, it) }) }
+        item { SettingsToggleItem("Redact lock screen", "Show generic notification text while locked.", redact,
+            { FieldPolicy.setRedact(context, it) }) }
+        item { SettingsToggleItem("Block screen capture", "Protect screenshots and recent app previews.", secure,
+            { FieldPolicy.setSecure(context, it) }) }
+        item {
+            Column {
+                Text(pack?.description ?: if (quiet) "Offline only. No map pack." else "Online OpenStreetMap tiles enabled.")
+                Button(onClick = { picker.launch(arrayOf("*/*")) }) { Text("Import licensed raster .mbtiles") }
+                if (pack != null) TextButton(onClick = { OfflineMbtilesManager.remove(context) }) {
+                    Text(if (quiet) "Remove map pack" else "Remove pack and enable online tiles")
+                }
+            }
+        }
+        item { SectionHeader(title = "Scan profile") }
+        item { Column {
+            ScanProfile.entries.forEach { mode ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = mode == profile, onClick = { FieldPolicy.select(context, mode) })
+                    Text(mode.label)
+                }
+            }
+            Text("Target scan ${profile.scanMs / 1000}s | " + if (quiet) "Probes off" else "Probes ${profile.probeMs / 1000}s")
+            Text("Wi-Fi requests ${profile.wifiMs / 1000}s | BLE 10s on, ${profile.blePauseMs / 1000}s off")
+            Text("Motion and alerts can speed checks. Heat or low power slows them. Android can throttle sensors.", color = TextSecondary)
+        } }
         // Detection sensitivity
         item {
             SectionHeader(title = "Detection Sensitivity")
@@ -219,23 +271,9 @@ fun SettingsScreen(
         item {
             SettingsToggleItem(
                 title = "Cooperative Localization",
-                subtitle = "Share anonymous signal observations with nearby Edge Sentinel users to collectively locate suspicious towers. Only grid-snapped position and cell signal data is shared.",
+                subtitle = "Allow enrolled peers to receive recent tower alerts, signal and grid-snapped receiver position during an explicit mesh session.",
                 checked = isCooperativeLocalization,
                 onCheckedChange = { viewModel.setCooperativeLocalization(it) }
-            )
-        }
-
-        // Demo mode
-        item {
-            SectionHeader(title = "Development")
-        }
-
-        item {
-            SettingsToggleItem(
-                title = "Demo Mode",
-                subtitle = "Use simulated data for testing and demonstration",
-                checked = isDemoMode,
-                onCheckedChange = { viewModel.setDemoMode(it) }
             )
         }
 
@@ -384,7 +422,7 @@ fun SettingsScreen(
 
         item {
             Button(
-                onClick = { viewModel.exportLogs(context) },
+                onClick = { preview = viewModel.timeline.preview() },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = SurfaceVariant,

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.detection.network
+
+import kotlinx.coroutines.*
 
 import android.content.Context
 import android.net.ConnectivityManager
@@ -56,55 +58,63 @@ class VpnMonitor @Inject constructor(
     private var wasVpnActiveInternal = false
     private var isRegistered = false
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var owners = 0
+    private val handles = mutableSetOf<Network>()
+    private var pending: Job? = null
+    private val unconsumed = ArrayDeque<Long>()
     private val vpnNetworkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val now = System.currentTimeMillis()
-            vpnConnectedSince = now
-            vpnDisconnectedSince = null
-            wasVpnActiveInternal = true
-
-            _vpnStatus.value = VpnStatusResult(
-                isVpnActive = true,
-                wasVpnActive = true,
-                vpnDropDetected = false,
-                vpnUptimeMs = 0L,
-                lastDropTimestamp = _vpnStatus.value.lastDropTimestamp
-            )
+            synchronized(this@VpnMonitor) {
+                if (!isRegistered) return
+                pending?.cancel()
+                handles.add(network)
+                if (vpnConnectedSince == null) vpnConnectedSince = System.currentTimeMillis()
+                vpnDisconnectedSince = null
+                wasVpnActiveInternal = true
+                refreshVpnState()
+            }
         }
 
         override fun onLost(network: Network) {
-            val now = System.currentTimeMillis()
-            val uptimeMs = vpnConnectedSince?.let { now - it } ?: 0L
-            vpnDisconnectedSince = now
-            vpnConnectedSince = null
-
-            val drops = _dropHistory.value + now
-            _dropHistory.value = drops.takeLast(100)
-
-            _vpnStatus.value = VpnStatusResult(
-                isVpnActive = false,
-                wasVpnActive = wasVpnActiveInternal,
-                vpnDropDetected = wasVpnActiveInternal,
-                vpnUptimeMs = uptimeMs,
-                vpnDowntimeMs = 0L,
-                lastDropTimestamp = now,
-                bypassLeakDetected = false
-            )
+            synchronized(this@VpnMonitor) {
+                if (!isRegistered || !handles.remove(network) || handles.isNotEmpty()) return
+                val lostAt = System.currentTimeMillis()
+                pending?.cancel()
+                pending = scope.launch {
+                    delay(2000)
+                    synchronized(this@VpnMonitor) {
+                        if (!isActive || !isRegistered || handles.isNotEmpty() || defaultIsVpn()) return@launch
+                        vpnConnectedSince = null
+                        vpnDisconnectedSince = lostAt
+                        _dropHistory.value = (_dropHistory.value + lostAt).takeLast(100)
+                        unconsumed.addLast(lostAt)
+                        if (unconsumed.size > 100) unconsumed.removeFirst()
+                        refreshVpnState()
+                    }
+                }
+            }
         }
     }
 
-    /**
-     * Starts monitoring VPN state changes.
-     * Call from a long-lived scope (Application or Service).
-     */
-    fun startMonitoring() {
-        if (isRegistered) return
+    private fun defaultIsVpn(): Boolean = connectivityManager.activeNetwork?.let {
+        connectivityManager.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    } == true
+
+    @Synchronized fun consumeDrops(): List<Long> {
+        val now = System.currentTimeMillis()
+        return unconsumed.filter { now - it in 0..300_000 }.also { unconsumed.clear() }
+    }
+
+    @Synchronized fun startMonitoring() {
+        if (isRegistered) { owners++; return }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         connectivityManager.registerNetworkCallback(request, vpnNetworkCallback)
         isRegistered = true
+        owners = 1
 
         // Check initial VPN state
         refreshVpnState()
@@ -113,8 +123,14 @@ class VpnMonitor @Inject constructor(
     /**
      * Stops monitoring VPN state changes.
      */
-    fun stopMonitoring() {
-        if (!isRegistered) return
+    @Synchronized fun stopMonitoring() {
+        if (!isRegistered || --owners > 0) return
+        pending?.cancel()
+        handles.clear()
+        unconsumed.clear()
+        vpnConnectedSince = null
+        vpnDisconnectedSince = null
+        wasVpnActiveInternal = false
         try {
             connectivityManager.unregisterNetworkCallback(vpnNetworkCallback)
         } catch (_: IllegalArgumentException) {
@@ -126,12 +142,12 @@ class VpnMonitor @Inject constructor(
     /**
      * Polls the current VPN state and checks for bypass/leak conditions.
      */
-    fun refreshVpnState(): VpnStatusResult {
+    @Synchronized fun refreshVpnState(): VpnStatusResult {
         val now = System.currentTimeMillis()
         val activeNetwork = connectivityManager.activeNetwork
         val capabilities = activeNetwork?.let { connectivityManager.getNetworkCapabilities(it) }
 
-        val vpnActive = capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val vpnActive = handles.isNotEmpty() || capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
         // Bypass/leak detection: inspect all active networks independently of whether
         // the current activeNetwork has TRANSPORT_VPN, so split-tunnel or non-VPN
@@ -150,10 +166,10 @@ class VpnMonitor @Inject constructor(
             timestamp = now,
             isVpnActive = vpnActive,
             wasVpnActive = wasVpnActiveInternal || vpnActive,
-            vpnDropDetected = wasVpnActiveInternal && !vpnActive,
+            vpnDropDetected = !vpnActive && vpnDisconnectedSince?.let { now - it in 0..300_000 } == true,
             vpnUptimeMs = uptimeMs,
             vpnDowntimeMs = downtimeMs,
-            lastDropTimestamp = _vpnStatus.value.lastDropTimestamp,
+            lastDropTimestamp = _dropHistory.value.lastOrNull(),
             bypassLeakDetected = bypassLeak,
             leakDetails = if (bypassLeak) "Non-VPN network carrying internet detected while VPN active" else null
         )

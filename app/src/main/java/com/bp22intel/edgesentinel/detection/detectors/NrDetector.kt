@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.detection.detectors
+
+import com.bp22intel.edgesentinel.sensor.usableRadio
 
 import android.os.Build
 import androidx.annotation.RequiresApi
@@ -44,18 +46,23 @@ class NrDetector @Inject constructor(
 
     override val type: ThreatType = ThreatType.NR_ANOMALY
 
+    private val timeline = ServingTimeline()
     override suspend fun analyze(
         cells: List<CellTower>,
         history: List<CellTower>
     ): DetectionResult? {
         // NR APIs require Android Q (API 29) minimum
+        return analyzeFrame(cells, history, timeline.observe(cells, ServingContext()))
+    }
+
+    internal fun analyzeFrame(cells: List<CellTower>, history: List<CellTower>, frame: ServingFrame?): DetectionResult? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
 
-        val nrCells = cells.filter { it.networkType == NetworkType.NR }
-        val nrHistory = history.filter { it.networkType == NetworkType.NR }
+        val nrCells = cells.filter { it.networkType == NetworkType.NR && it.usableRadio() }
+        val nrHistory = history.filter { it.networkType == NetworkType.NR && it.usableRadio() }
 
         // If no NR cells visible and no NR history, nothing to analyze
-        if (nrCells.isEmpty() && nrHistory.isEmpty()) return null
+        if (nrCells.isEmpty() && frame?.previous?.networkType != NetworkType.NR) return null
 
         val allIndicators = mutableMapOf<String, String>()
         var totalScore = 0.0
@@ -66,16 +73,13 @@ class NrDetector @Inject constructor(
         totalScore += scoreIndicators(fakeGnodebIndicators)
 
         // --- 2. NR downgrade attack detection ---
-        val recentHistory = filterRecentHistory(
-            history,
-            NrAnomalyPatterns.DOWNGRADE_DETECTION_WINDOW_MS
-        )
-        val downgradeIndicators = NrAnomalyPatterns.detectNrDowngrade(cells, recentHistory)
+        val recentHistory = frame?.intervals.orEmpty()
+        val downgradeIndicators = NrAnomalyPatterns.detectNrDowngrade(listOfNotNull(frame?.current), listOfNotNull(frame?.previous))
         allIndicators.putAll(downgradeIndicators)
         totalScore += scoreIndicators(downgradeIndicators) * 1.5 // Downgrade attacks weighted higher
 
         // --- 3. Bidding-down attack detection ---
-        val biddingDownIndicators = NrAnomalyPatterns.detectBiddingDown(nrCells, history)
+        val biddingDownIndicators = NrAnomalyPatterns.detectBiddingDown(nrCells, recentHistory)
         allIndicators.putAll(biddingDownIndicators)
         totalScore += scoreIndicators(biddingDownIndicators)
 
@@ -99,6 +103,14 @@ class NrDetector @Inject constructor(
         allIndicators.putAll(cipherIndicators)
         totalScore += scoreIndicators(cipherIndicators) * 2.0
 
+        if (frame != null && downgradeIndicators.isNotEmpty()) {
+            allIndicators["lineageId"] = "rat:${frame.context.subscriptionId}:${frame.current.lastSeen}"
+        }
+        val prior = frame?.previous
+        if (prior?.networkType == NetworkType.NR && frame.current.lastSeen - prior.firstSeen in 1..14_999L) {
+            allIndicators["nr_short_duration_${prior.cid}"] = "Short completed serving interval"
+            totalScore += 0.5
+        }
         if (totalScore <= 0.0) return null
 
         val confidence = when {
@@ -128,25 +140,16 @@ class NrDetector @Inject constructor(
         nrCells: List<CellTower>
     ): Map<String, String> {
         val indicators = mutableMapOf<String, String>()
-        val currentState = nrMonitor.connectionState.value
+        val currentState = nrMonitor.freshMode()
 
         // If we see NR cells but NrMonitor says NOT_ON_NR, there's a mismatch
-        if (nrCells.isNotEmpty() && currentState == NrConnectionState.NOT_ON_NR) {
+        if (nrCells.any { it.isRegistered } && currentState == NrConnectionState.NOT_ON_NR) {
             indicators["nr_state_mismatch"] =
-                "NR cells visible (${nrCells.size}) but connection state reports NOT_ON_NR — " +
+                "NR cells visible (${nrCells.size}) but connection state reports NOT_ON_NR - " +
                     "possible display info spoofing or measurement gap"
         }
 
         // If NrMonitor reported recent rapid state changes, flag it
-        val recentDistinctCells = nrMonitor.getDistinctNrCellCount(
-            NrAnomalyPatterns.RAPID_CHANGE_WINDOW_MS
-        )
-        if (recentDistinctCells > NrAnomalyPatterns.MAX_NR_CELL_CHANGES_IN_WINDOW) {
-            indicators["nr_excessive_cell_churn"] =
-                "$recentDistinctCells distinct NR cells observed in last " +
-                    "${NrAnomalyPatterns.RAPID_CHANGE_WINDOW_MS / 1000}s"
-        }
-
         return indicators
     }
 
@@ -167,6 +170,7 @@ class NrDetector @Inject constructor(
         var score = 0.0
         for ((key, _) in indicators) {
             score += when {
+                key == "from5G" || key == "toNetwork" -> 0.0
                 // High-severity indicators
                 key.startsWith("nr_progressive_downgrade") -> 2.5
                 key.startsWith("nr_lte_oscillation") -> 2.0

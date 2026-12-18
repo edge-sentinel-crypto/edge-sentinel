@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,10 @@
  */
 
 package com.bp22intel.edgesentinel.ui.alerts
+
+import com.bp22intel.edgesentinel.detection.geo.targetIdentity
+
+import com.bp22intel.edgesentinel.fusion.asFusionEvent
 
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -84,26 +88,16 @@ class AlertDetailViewModel @Inject constructor(
                 // Check if user already gave feedback on this alert.
                 val existingFeedback = feedbackDao.getFeedbackForAlert(alertId)
 
-                // Get user's current GPS
-                var userLat: Double? = null
-                var userLon: Double? = null
-                try {
-                    val locationManager = appContext.getSystemService(android.content.Context.LOCATION_SERVICE) as android.location.LocationManager
-                    @Suppress("MissingPermission")
-                    val lastLoc = locationManager.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
-                        ?: locationManager.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
-                    if (lastLoc != null) {
-                        userLat = lastLoc.latitude
-                        userLon = lastLoc.longitude
-                    }
-                } catch (_: Exception) { /* permission denied or unavailable */ }
-
-                // Try persistent estimated position first (continuous tracking)
-                val details = try { org.json.JSONObject(alert.detailsJson) } catch (_: Exception) { org.json.JSONObject() }
-                val alertMcc = details.optInt("mcc", 0)
-                val alertMnc = details.optInt("mnc", 0)
-                val alertLac = details.optInt("lac", 0)
-                val alertCid = details.optInt("cellId", details.optInt("cid", 0))
+                // Use the recorded receiver only; never substitute the current phone location.
+                val recorded = runCatching { JSONObject(alert.detailsJson) }.getOrNull()
+                val userLat = recorded?.optDouble("receiverLatitude")?.takeIf { it in -90.0..90.0 }
+                val userLon = recorded?.optDouble("receiverLongitude")?.takeIf { it in -180.0..180.0 }
+                val target = alert.targetIdentity()
+                val alertMcc = target?.mcc ?: 0
+                val alertMnc = target?.mnc ?: 0
+                val alertLac = target?.area ?: 0
+                val radio = target?.radio ?: "UNKNOWN"
+                val alertCid = target?.cid ?: 0L
 
                 var towerLat: Double? = null
                 var towerLon: Double? = null
@@ -115,7 +109,7 @@ class AlertDetailViewModel @Inject constructor(
                 // 1) Check persistent estimated positions (from continuous tracker)
                 if (alertMcc > 0 && alertCid > 0) {
                     val estimated = towerPositionTracker.getEstimatedPosition(
-                        alertMcc, alertMnc, alertLac, alertCid
+                        alertMcc, alertMnc, alertLac, alertCid, radio
                     )
                     if (estimated != null) {
                         towerLat = estimated.estimatedLat
@@ -148,7 +142,7 @@ class AlertDetailViewModel @Inject constructor(
                 // 3) Fallback: OpenCelliD DB lookup
                 if (towerLat == null && alertMcc > 0 && alertCid > 0) {
                     try {
-                        val tower = towerDatabaseManager.lookupTower(alertMcc, alertMnc, alertLac, alertCid)
+                        val tower = towerDatabaseManager.lookupTower(alertMcc, alertMnc, alertLac, alertCid, radio)
                         if (tower != null) {
                             towerLat = tower.latitude
                             towerLon = tower.longitude
@@ -175,7 +169,7 @@ class AlertDetailViewModel @Inject constructor(
 
                 // Start observing live position updates for this tower
                 if (alertMcc > 0 && alertCid > 0) {
-                    observeTowerPositionUpdates(alertMcc, alertMnc, alertLac, alertCid)
+                    observeTowerPositionUpdates(alertMcc, alertMnc, alertLac, alertCid, radio)
                 }
             } else {
                 _uiState.value = AlertDetailUiState(isLoading = false)
@@ -183,7 +177,7 @@ class AlertDetailViewModel @Inject constructor(
         }
     }
 
-    /** Job for the live tower position observation — cancelled when no longer needed. */
+    /** Job for the live tower position observation - cancelled when no longer needed. */
     private var towerObserveJob: Job? = null
 
     /**
@@ -191,10 +185,10 @@ class AlertDetailViewModel @Inject constructor(
      * Each new scan cycle that sees this tower will emit a refined estimate.
      * The map marker moves and the accuracy circle shrinks in real-time.
      */
-    private fun observeTowerPositionUpdates(mcc: Int, mnc: Int, lac: Int, cid: Int) {
+    private fun observeTowerPositionUpdates(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String) {
         towerObserveJob?.cancel()
         towerObserveJob = viewModelScope.launch {
-            towerPositionTracker.observeTowerPosition(mcc, mnc, lac, cid)
+            towerPositionTracker.observeTowerPosition(mcc, mnc, lac, cid, radio)
                 .filterNotNull()
                 .collectLatest { estimated ->
                     val current = _uiState.value
@@ -225,6 +219,7 @@ class AlertDetailViewModel @Inject constructor(
     fun acknowledgeAlert() {
         viewModelScope.launch {
             alertRepository.acknowledgeAlert(alertId)
+            _uiState.value.alert?.let { sensorFusionEngine.dismissDetection(it.asFusionEvent().eventId) }
             _uiState.value = _uiState.value.copy(isAcknowledged = true)
         }
     }
@@ -245,6 +240,7 @@ class AlertDetailViewModel @Inject constructor(
 
             val entity = AlertFeedbackEntity(
                 alertId = alert.id,
+                targetKey = alert.targetKey,
                 threatType = alert.threatType.name,
                 feedback = feedback,
                 cellId = details.optLong("cellId", -1L).takeIf { it > 0 },
@@ -263,22 +259,11 @@ class AlertDetailViewModel @Inject constructor(
                 detailsSnapshot = alert.detailsJson
             )
 
-            feedbackDao.insertFeedback(entity)
+            if (feedbackDao.insertFeedback(entity) < 0) return@launch
 
             // For KNOWN_DEVICE on WiFi alerts: trust the SSID (all APs broadcasting it)
             val isWifiAlert = ssid != null || bssid != null
-            if (feedback == "KNOWN_DEVICE" && isWifiAlert && ssid != null) {
-                // Add the SSID as a trusted network. Insert a representative entry
-                // with the BSSID from this alert; the trust is SSID-level.
-                trustedNetworkDao.insert(
-                    TrustedNetworkEntity(
-                        bssid = bssid ?: "ssid-trust:$ssid",
-                        ssid = ssid,
-                        label = "$ssid (trusted via alert feedback)"
-                    )
-                )
-            }
-
+            // Feedback alone does not prove the AP's security type or authorize SSID-wide trust.
             val confirmationMsg = when {
                 feedback == "FALSE_POSITIVE" && isWifiAlert ->
                     "Got it. Future alerts for this network will be adjusted."
@@ -287,7 +272,7 @@ class AlertDetailViewModel @Inject constructor(
                 feedback == "CONFIRMED_THREAT" ->
                     "Confirmed. We'll stay extra alert for this threat type here."
                 feedback == "KNOWN_DEVICE" && ssid != null ->
-                    "\"$ssid\" and all its access points are now trusted. Future evil-twin alerts for this network will be suppressed."
+                    "Acknowledged this event. Set AP trust separately in Wi-Fi."
                 feedback == "KNOWN_DEVICE" ->
                     "Good catch! This tower is now marked as a known device (booster/femtocell). We'll suppress future alerts for this tower but the detection was correct."
                 else -> "Noted. We'll keep monitoring."
@@ -300,51 +285,10 @@ class AlertDetailViewModel @Inject constructor(
 
             // Auto-acknowledge this alert + ALL matching alerts for the same tower/network.
             if (feedback == "FALSE_POSITIVE" || feedback == "KNOWN_DEVICE") {
-                // Acknowledge this specific alert
                 alertRepository.acknowledgeAlert(alertId)
                 _uiState.value = _uiState.value.copy(isAcknowledged = true)
 
-                // Bulk-acknowledge ALL alerts for this tower CID or SSID.
-                // For cell towers: the anomalous CID may not be in the "cellId"
-                // field (which stores the serving cell). The flagged CID appears
-                // in indicator keys like "duplicate_cid_245249855" or "band_change_245249855".
-                // So we search for the CID number anywhere in the JSON string.
-                if (isWifiAlert && ssid != null) {
-                    alertRepository.acknowledgeAllForSsid(ssid)
-                } else {
-                    // Try the cellId field first (covers serving cell alerts)
-                    val cid = details.optLong("cellId", -1L)
-                    if (cid > 0) {
-                        alertRepository.acknowledgeAllForSsid("$cid")
-                    }
-                    // Also extract CIDs from indicator keys (e.g. "duplicate_cid_pci_245249855")
-                    val allCids = mutableSetOf<String>()
-                    details.keys().forEach { key ->
-                        // Keys like band_change_12345, duplicate_cid_12345, signal_anomaly_12345
-                        val parts = key.split("_")
-                        val lastPart = parts.lastOrNull() ?: ""
-                        if (lastPart.toLongOrNull() != null && lastPart.length >= 3) {
-                            allCids.add(lastPart)
-                        }
-                    }
-                    allCids.forEach { cidStr ->
-                        alertRepository.acknowledgeAllForSsid(cidStr)
-                    }
-                }
-
-                // Dismiss from fusion engine + recalculate.
-                // Dismiss the specific type AND related types (a trusted tower
-                // may have triggered multiple detector types).
-                sensorFusionEngine.dismissDetection(alert.threatType.name)
-                if (!isWifiAlert) {
-                    // Cell tower trust: also dismiss related cellular detections
-                    listOf(
-                        "FAKE_BTS", "KNOWN_TOWER_ANOMALY", "SIGNAL_ANOMALY",
-                        "NETWORK_DOWNGRADE", "REGISTRATION_FAILURE",
-                        "TEMPORAL_ANOMALY", "COMPOUND_PATTERN", "NR_ANOMALY"
-                    ).forEach { sensorFusionEngine.dismissDetection(it) }
-                }
-                sensorFusionEngine.recalculateClean()
+                sensorFusionEngine.dismissDetection(alert.asFusionEvent().eventId)
             }
         }
     }

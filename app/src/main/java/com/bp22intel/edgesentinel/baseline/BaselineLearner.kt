@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -145,8 +145,8 @@ class BaselineLearner @Inject constructor() {
         existing: List<ExpectedTower>,
         current: List<CellTower>
     ): List<ExpectedTower> {
-        val currentMap = current.associateBy { it.cid }
-        val existingMap = existing.associateBy { it.cid }
+        val currentMap = current.associateBy { it.identity }
+        val existingMap = existing.associateBy { it.identity }
         val allCids = existingMap.keys + currentMap.keys
 
         return allCids.map { cid ->
@@ -164,13 +164,13 @@ class BaselineLearner @Inject constructor() {
                     )
                 }
                 exp != null -> {
-                    // Tower not seen this scan — decay appearance rate
+                    // Tower not seen this scan - decay appearance rate
                     exp.copy(
                         appearanceRate = maxOf(0.0, exp.appearanceRate - APPEARANCE_DECAY)
                     )
                 }
                 else -> {
-                    // New tower — add with low initial appearance rate
+                    // New tower - add with low initial appearance rate
                     val tower = cur!!
                     ExpectedTower(
                         cid = tower.cid,

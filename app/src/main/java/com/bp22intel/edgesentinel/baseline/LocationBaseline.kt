@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -13,7 +13,7 @@ package com.bp22intel.edgesentinel.baseline
 /**
  * RF fingerprint baseline for a geographic location cluster.
  *
- * Built entirely from the user's own passive observations — no cloud data,
+ * Built entirely from the user's own passive observations - no cloud data,
  * no external baseline sharing. Location clustering uses on-device GPS.
  */
 data class LocationBaseline(
@@ -38,7 +38,7 @@ data class LocationBaseline(
  * Expected cell tower at a baselined location.
  */
 data class ExpectedTower(
-    val cid: Int,
+    val cid: Long,
     val lacTac: Int,
     val mcc: Int,
     val mnc: Int,
@@ -104,3 +104,6 @@ data class BaselineAnomalyResult(
     val confidence: BaselineConfidence,
     val details: Map<String, String>
 )
+
+internal val ExpectedTower.identity get() = com.bp22intel.edgesentinel.domain.model.TowerIdentity(
+    com.bp22intel.edgesentinel.domain.model.normalizeRadio(networkType), mcc, mnc, lacTac, cid)

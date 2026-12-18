@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -36,7 +36,7 @@ import javax.inject.Singleton
  * - NXDOMAIN hijacking: ISP/state redirecting failed lookups to controlled servers
  */
 @Singleton
-class DnsIntegrityChecker @Inject constructor() {
+class DnsIntegrityChecker @Inject constructor(@dagger.hilt.android.qualifiers.ApplicationContext private val context: android.content.Context) {
 
     companion object {
         /** Trusted public DNS resolvers used for cross-validation. */
@@ -66,18 +66,20 @@ class DnsIntegrityChecker @Inject constructor() {
     /**
      * Runs a full DNS integrity check across sensitive domains and NXDOMAIN test.
      */
-    suspend fun runFullCheck(): DnsIntegrityResult = withContext(Dispatchers.IO) {
+    suspend fun runFullCheck(route: ProbeRoute? = NetworkProbePolicy.capture(context)): DnsIntegrityResult = withContext(Dispatchers.IO) {
+        if (route?.valid() != true) return@withContext DnsIntegrityResult(domainResults = emptyList(), overallClean = false, status = NetworkProbePolicy.unavailable)
         val domainResults = SENSITIVE_DOMAINS.map { domain ->
-            async { checkDomain(domain) }
+            async { checkDomain(domain, route) }
         }.awaitAll()
 
-        val nxdomainResult = checkNxdomainHijack()
+        val nxdomainResult = checkNxdomainHijack(route, domainResults.any { it.deviceResult.resolvedAddresses.isNotEmpty() })
+        if (!route.valid()) return@withContext DnsIntegrityResult(domainResults = emptyList(), overallClean = false, status = NetworkProbePolicy.unavailable)
 
         val hijackedDomains = domainResults.filter { it.hijackDetected }.map { it.domain }
 
         DnsIntegrityResult(
             domainResults = domainResults + listOfNotNull(nxdomainResult),
-            overallClean = hijackedDomains.isEmpty() && !nxdomainResult.nxdomainHijacked,
+            overallClean = (domainResults + nxdomainResult).all { it.status == ProbeStatus.PASS },
             hijackedDomains = hijackedDomains,
             nxdomainHijacked = nxdomainResult.nxdomainHijacked
         )
@@ -86,10 +88,13 @@ class DnsIntegrityChecker @Inject constructor() {
     /**
      * Checks a single domain by comparing device DNS against trusted resolvers.
      */
-    suspend fun checkDomain(domain: String): DnsCheckResult = withContext(Dispatchers.IO) {
-        val deviceResult = resolveWithDefault(domain, ipv4Only = true)
+    suspend fun checkDomain(domain: String, route: ProbeRoute? = NetworkProbePolicy.capture(context)): DnsCheckResult = withContext(Dispatchers.IO) {
+        if (route?.valid() != true) return@withContext DnsCheckResult(domain,
+            deviceResult = DnsResolverResult("", "Device", emptyList(), 0, "Unavailable"),
+            trustedResults = emptyList(), hijackDetected = false, status = NetworkProbePolicy.unavailable)
+        val deviceResult = resolveWithDefault(route, domain, ipv4Only = true)
         val trustedResults = TRUSTED_RESOLVERS.map { (addr, name) ->
-            async { resolveWithResolver(domain, addr, name) }
+            async { resolveWithResolver(route, domain, addr, name) }
         }.awaitAll()
 
         val trustedAddresses = trustedResults
@@ -97,10 +102,13 @@ class DnsIntegrityChecker @Inject constructor() {
             .toSet()
 
         // Compare IPv4 A records only. On IPv6-only or NAT64 networks where the
-        // system resolver returns no IPv4 addresses, treat the comparison as clean
+        // system resolver returns no IPv4 addresses, leave the comparison inconclusive
         // rather than raising a false-positive DNS_HIJACK against Type-A UDP answers.
         val deviceAddresses = deviceResult.resolvedAddresses.toSet()
-        val hijackDetected = if (deviceAddresses.isNotEmpty() && trustedAddresses.isNotEmpty()) {
+        val disagreement = deviceAddresses.isNotEmpty() && trustedAddresses.isNotEmpty() &&
+            deviceAddresses.intersect(trustedAddresses).isEmpty()
+        val consensus = trustedResults.flatMap { it.resolvedAddresses.distinct() }.groupingBy { it }.eachCount().values.any { it >= 2 }
+        val hijackDetected = if (disagreement && consensus && route.valid()) {
             (deviceAddresses - trustedAddresses).isNotEmpty() &&
                     (deviceAddresses intersect trustedAddresses).isEmpty()
         } else false
@@ -110,6 +118,12 @@ class DnsIntegrityChecker @Inject constructor() {
             deviceResult = deviceResult,
             trustedResults = trustedResults,
             hijackDetected = hijackDetected,
+            status = when {
+                !route.valid() -> NetworkProbePolicy.unavailable
+                hijackDetected -> ProbeStatus.SUSPICIOUS
+                disagreement || deviceAddresses.isEmpty() || trustedAddresses.isEmpty() -> ProbeStatus.INCONCLUSIVE
+                else -> ProbeStatus.PASS
+            },
             mismatchDetails = if (hijackDetected) {
                 "Device resolved to ${deviceAddresses.joinToString()}, " +
                         "trusted resolvers returned ${trustedAddresses.joinToString()}"
@@ -121,8 +135,8 @@ class DnsIntegrityChecker @Inject constructor() {
      * Checks for NXDOMAIN hijacking by querying a known-nonexistent domain.
      * If any resolver returns an IP address, the ISP/state is redirecting failed lookups.
      */
-    private suspend fun checkNxdomainHijack(): DnsCheckResult = withContext(Dispatchers.IO) {
-        val deviceResult = resolveWithDefault(NXDOMAIN_TEST)
+    private suspend fun checkNxdomainHijack(route: ProbeRoute, hasPositiveControl: Boolean): DnsCheckResult = withContext(Dispatchers.IO) {
+        val deviceResult = resolveWithDefault(route, NXDOMAIN_TEST)
         val hijacked = deviceResult.resolvedAddresses.isNotEmpty() && deviceResult.error == null
 
         DnsCheckResult(
@@ -131,8 +145,13 @@ class DnsIntegrityChecker @Inject constructor() {
             trustedResults = emptyList(),
             hijackDetected = false,
             nxdomainHijacked = hijacked,
+            status = when {
+                hijacked -> ProbeStatus.SUSPICIOUS
+                hasPositiveControl && deviceResult.error == "UnknownHostException" -> ProbeStatus.PASS
+                else -> ProbeStatus.INCONCLUSIVE
+            },
             mismatchDetails = if (hijacked) {
-                "NXDOMAIN query returned ${deviceResult.resolvedAddresses.joinToString()} — " +
+                "NXDOMAIN query returned ${deviceResult.resolvedAddresses.joinToString()} - " +
                         "ISP/state is redirecting failed DNS lookups"
             } else null
         )
@@ -142,10 +161,11 @@ class DnsIntegrityChecker @Inject constructor() {
      * Resolves a domain using the device's default DNS resolver (system InetAddress).
      * When [ipv4Only] is true, filters results to [Inet4Address] for parity with UDP Type-A queries.
      */
-    private fun resolveWithDefault(domain: String, ipv4Only: Boolean = false): DnsResolverResult {
+    private fun resolveWithDefault(route: ProbeRoute, domain: String, ipv4Only: Boolean = false): DnsResolverResult {
         val start = System.currentTimeMillis()
         return try {
-            val allResolved = InetAddress.getAllByName(domain)
+            route.requireActive()
+            val allResolved = route.network.getAllByName(domain)
             val filtered = if (ipv4Only) {
                 allResolved.filterIsInstance<Inet4Address>()
             } else {
@@ -166,7 +186,7 @@ class DnsIntegrityChecker @Inject constructor() {
                 resolverName = "Device Default",
                 resolvedAddresses = emptyList(),
                 queryTimeMs = System.currentTimeMillis() - start,
-                error = e.message
+                error = e.javaClass.simpleName
             )
         }
     }
@@ -176,12 +196,14 @@ class DnsIntegrityChecker @Inject constructor() {
      * Constructs a minimal DNS A-record query packet and parses the response.
      */
     private fun resolveWithResolver(
+        route: ProbeRoute,
         domain: String,
         resolverAddress: String,
         resolverName: String
     ): DnsResolverResult {
         val start = System.currentTimeMillis()
         return try {
+            route.requireActive()
             val query = buildDnsQuery(domain)
             val socket = DatagramSocket().apply {
                 soTimeout = DNS_TIMEOUT_MS
@@ -190,12 +212,16 @@ class DnsIntegrityChecker @Inject constructor() {
 
             socket.use { s ->
                 val sendPacket = DatagramPacket(query, query.size, serverAddr, DNS_PORT)
+                route.network.bindSocket(s)
+                s.connect(serverAddr, DNS_PORT)
+                route.requireActive()
                 s.send(sendPacket)
 
                 val responseBuffer = ByteArray(512)
                 val receivePacket = DatagramPacket(responseBuffer, responseBuffer.size)
                 s.receive(receivePacket)
 
+                check(receivePacket.length >= 12 && responseBuffer[0] == query[0] && responseBuffer[1] == query[1])
                 val addresses = parseDnsResponse(responseBuffer, receivePacket.length)
                 DnsResolverResult(
                     resolverAddress = resolverAddress,
@@ -210,7 +236,7 @@ class DnsIntegrityChecker @Inject constructor() {
                 resolverName = resolverName,
                 resolvedAddresses = emptyList(),
                 queryTimeMs = System.currentTimeMillis() - start,
-                error = e.message
+                error = e.javaClass.simpleName
             )
         }
     }

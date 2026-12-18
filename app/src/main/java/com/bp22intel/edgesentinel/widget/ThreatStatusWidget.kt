@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -12,6 +12,7 @@ package com.bp22intel.edgesentinel.widget
 
 import android.content.Context
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -26,7 +27,6 @@ import androidx.glance.layout.Alignment
 import androidx.glance.layout.Column
 import androidx.glance.layout.Spacer
 import androidx.glance.layout.fillMaxSize
-import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.text.FontWeight
@@ -34,37 +34,35 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.bp22intel.edgesentinel.MainActivity
-import com.bp22intel.edgesentinel.domain.model.ThreatLevel
+import com.bp22intel.edgesentinel.service.StatusSnapshot
+
+internal data class WidgetText(val label: String, val detail: String)
+
+internal fun StatusSnapshot.widgetText(now: Long): WidgetText {
+    if (!fresh(now)) return WidgetText("UNKNOWN", "No current scan")
+    val summary = if (monitoringActive) coverageSummary else "Inactive"
+    val time = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(updatedAtMs))
+    return WidgetText(status, "$summary | $activeAlertCount open | $time")
+}
 
 class ThreatStatusWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         provideContent {
-            ThreatStatusContent(
-                threatLevel = ThreatLevel.CLEAR,
-                isRunning = true
-            )
+            val revision = StatusSnapshot.revision.collectAsState().value
+            ThreatStatusContent(androidx.compose.runtime.remember(revision) { StatusSnapshot.read(context) })
         }
     }
 }
 
 @Composable
-private fun ThreatStatusContent(
-    threatLevel: ThreatLevel,
-    isRunning: Boolean
-) {
-    val statusColor = when (threatLevel) {
-        ThreatLevel.CLEAR -> ColorProvider(Color(0xFF10B981))
-        ThreatLevel.SUSPICIOUS -> ColorProvider(Color(0xFFF59E0B))
-        ThreatLevel.THREAT -> ColorProvider(Color(0xFFEF4444))
-    }
-
-    val statusLabel = when (threatLevel) {
-        ThreatLevel.CLEAR -> "CLEAR"
-        ThreatLevel.SUSPICIOUS -> "SUSPICIOUS"
-        ThreatLevel.THREAT -> "THREAT"
-    }
-
+private fun ThreatStatusContent(snapshot: StatusSnapshot) {
+    val text = snapshot.widgetText(System.currentTimeMillis())
+    val statusColor = ColorProvider(when (text.label) {
+        "THREAT" -> Color(0xFFEF4444)
+        "WARNING" -> Color(0xFFF59E0B)
+        else -> Color(0xFF94A3B8)
+    })
     Column(
         modifier = GlanceModifier
             .fillMaxSize()
@@ -84,7 +82,7 @@ private fun ThreatStatusContent(
         Spacer(modifier = GlanceModifier.height(8.dp))
 
         Text(
-            text = statusLabel,
+            text = text.label,
             style = TextStyle(
                 color = statusColor,
                 fontSize = 18.sp,
@@ -95,7 +93,7 @@ private fun ThreatStatusContent(
         Spacer(modifier = GlanceModifier.height(6.dp))
 
         Text(
-            text = if (isRunning) "Monitoring active" else "Monitoring inactive",
+            text = text.detail,
             style = TextStyle(fontSize = 10.sp)
         )
     }

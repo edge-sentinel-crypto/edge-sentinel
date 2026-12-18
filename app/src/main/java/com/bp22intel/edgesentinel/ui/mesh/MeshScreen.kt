@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -147,6 +147,13 @@ fun MeshScreen(
     viewModel: MeshViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val quiet by com.bp22intel.edgesentinel.service.FieldPolicy.quiet.collectAsState()
+    var code by remember { mutableStateOf("") }
+    var creator by remember { mutableStateOf(false) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(viewModel) {
+        viewModel.session.show()
+        onPauseOrDispose { viewModel.session.hide() }
+    }
     val coopEnabled by viewModel.isCooperativeEnabled.collectAsState()
     var showCoopGuide by remember { mutableStateOf(false) }
     
@@ -166,7 +173,7 @@ fun MeshScreen(
     val consensusAlerts = if (uiState.correlatedAlerts.isNotEmpty()) {
         uiState.correlatedAlerts.map { correlated ->
             ConsensusAlert(
-                threatDescription = "Suspicious tower CID ${correlated.cellCid ?: "unknown"}",
+                threatDescription = "${correlated.identity.key} | ${correlated.threatType}",
                 detectingPeerCount = correlated.peerCount,
                 totalNearbyPeers = realPeers.size + 1,
                 confidenceLevel = when {
@@ -196,7 +203,7 @@ fun MeshScreen(
     
     val meshStats = MeshStats(
         totalPeersToday = realPeers.size,
-        alertsShared = uiState.totalAlertsReceived,
+        alertsShared = uiState.sent,
         alertsReceived = uiState.totalAlertsReceived,
         correlatedDetections = uiState.corroboratedAlertCount,
         cooperativeLocations = coopState.trilaterations.count { it.hasEstimate }
@@ -227,6 +234,26 @@ fun MeshScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("${uiState.enrolled} enrolled | ${uiState.nearby} nearby | ${uiState.connectedPeerCount} authenticated")
+                if (quiet || !coopEnabled) Text("In Settings, allow cooperative localization and disable Network-Quiet before pairing.")
+                else if (!uiState.isActive && !uiState.starting) {
+                    Text("Generate a unique code per peer. Show it privately to that person, who enters it here. Both must confirm. Start shares recent tower alerts, signal and approximate position only with enrolled peers. Stop forgets all keys.")
+                    androidx.compose.material3.OutlinedTextField(value = code, readOnly = creator, singleLine = true,
+                        onValueChange = { code = it.take(32) }, label = { Text(if (creator) "Show privately" else "Peer code") })
+                    Row {
+                        TextButton(onClick = { creator = !creator; code = if (creator) viewModel.session.invite() else "" }) {
+                            Text(if (creator) "Enter instead" else "Generate")
+                        }
+                        TextButton(enabled = code.length == 32, onClick = {
+                            viewModel.session.enroll(code, creator); code = ""; creator = false
+                        }) { Text("Confirm peer") }
+                    }
+                    if (uiState.enrolled > 0) TextButton(onClick = viewModel::stopMesh) { Text("Forget peers") }
+                }
+            }
+        }
         // Top Status Bar
         item { 
             MeshStatusCard(
@@ -310,7 +337,7 @@ fun MeshScreen(
                 item {
                     SectionHeader(title = "Cooperative Tracking")
                 }
-                items(coopState.trackedCids, key = { it.cid }) { trackedCid ->
+                items(coopState.trackedCids, key = { it.identity }) { trackedCid ->
                     CooperativeTrackedCidCard(trackedCid)
                 }
             }
@@ -435,7 +462,7 @@ private fun CooperativeModeCard(coopState: CooperativeModeState) {
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Contributing ${coopState.sharingObservationCount} observations to ${coopState.edgeSentinelPeerCount} peers",
+                            text = "${coopState.sharingObservationCount} eligible local observations with fresh capture fixes",
                             style = MaterialTheme.typography.bodySmall,
                             color = CoopGold
                         )
@@ -481,7 +508,7 @@ private fun CooperativeTrackedCidCard(trackedCid: TrackedCid) {
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text(
-                    text = "CID ${trackedCid.cid}",
+                    text = trackedCid.identity,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
                     color = if (trackedCid.hasEstimate) CoopGold else TextSecondary
@@ -501,7 +528,7 @@ private fun CooperativeTrackedCidCard(trackedCid: TrackedCid) {
 
                 if (trackedCid.hasEstimate) {
                     Text(
-                        text = "📍 Located — ${trackedCid.accuracyLabel}",
+                        text = "📍 Located - ${trackedCid.accuracyLabel}",
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Medium,
                         color = CoopGold
@@ -575,7 +602,7 @@ private fun MeshStatusCard(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                if (state.isActive) "Active — Scanning + Advertising" else "Disabled",
+                                if (state.isActive) "BLE active" else if (state.starting) "Starting BLE" else "Stopped",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = TextSecondary
                             )
@@ -584,14 +611,15 @@ private fun MeshStatusCard(
                 }
                 
                 Switch(
-                    checked = state.isActive,
+                    checked = state.isActive || state.starting,
                     onCheckedChange = { enabled ->
                         if (enabled) onStart() else onStop()
                     }
                 )
             }
             
-            if (state.isActive) {
+            if (state.starting || state.isActive) {
+                Text("Scanner: ${state.scanning} | GATT: ${state.gattReady} | Advertising: ${state.advertising}")
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -599,7 +627,7 @@ private fun MeshStatusCard(
                 ) {
                     val esPeers = state.discoveredPeers.count { it.isEdgeSentinel }
                     Text(
-                        "$peerCount devices nearby" + if (esPeers > 0) " ($esPeers Edge Sentinel)" else "",
+                        "$peerCount authenticated",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MeshCyan
                     )
@@ -823,7 +851,7 @@ private fun ConsensusAlertCard(consensus: ConsensusAlert) {
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        "Correlated detection — ${consensus.confidenceLevel.uppercase()} confidence",
+                        "Correlated detection - ${consensus.confidenceLevel.uppercase()} confidence",
                         style = MaterialTheme.typography.bodySmall,
                         color = consensusColor,
                         fontWeight = FontWeight.Medium
@@ -976,52 +1004,10 @@ private fun CooperativeGuideSheet(onDismiss: () -> Unit) {
             )
             Spacer(modifier = Modifier.height(16.dp))
 
-            GuideStep("1", "Install Edge Sentinel on every team member's phone",
-                "Each device becomes a sensor node. More devices = more accurate positioning.")
-            GuideStep("2", "Enable Mesh Network",
-                "Dashboard \u2192 Mesh Network \u2192 Enable. Devices find each other automatically via Bluetooth within ~50m line of sight.")
-            GuideStep("3", "Spread out around the area of concern",
-                "Devices need to be at different positions (50m+ apart) to triangulate. Think corners of a building, different floors, or spread across a facility.")
-            GuideStep("4", "Threats are automatically shared and triangulated",
-                "When a suspicious tower is detected, your phone shares anonymous signal observations with nearby Edge Sentinel users. With 3+ devices seeing the same tower, the system triangulates its position.")
-
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(
-                text = "WHAT\u2019S SHARED",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = StatusElevated
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text("\u2022 Your approximate position (grid-snapped to ~100m \u2014 not exact GPS)",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            Text("\u2022 Signal strength and timing advance for the suspicious tower",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            Text("\u2022 Anonymous device ID (rotated every 24 hours)",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            Text("\u2022 NO personal data, NO exact location, NO phone identity",
-                style = MaterialTheme.typography.bodySmall, color = TextPrimary,
-                fontWeight = FontWeight.SemiBold)
-
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(
-                text = "TIPS FOR BEST RESULTS",
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Bold,
-                color = StatusClear
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text("\u2022 5+ devices can locate a tower to \u00b1100m",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            Text("\u2022 3 devices is the minimum for triangulation",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            Text("\u2022 Walk around the area \u2014 even 1 device moving gives multiple observation points",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            Text("\u2022 Stay within Bluetooth range (~50m) of at least one other device",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-            Text("\u2022 The system works solo too \u2014 cooperative mode just makes it better",
-                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
-
+            GuideStep("1", "Enroll each peer privately", "Use a different generated code for each pair. Do not reuse codes. Pairing authenticates possession of the code, not a person's identity.")
+            GuideStep("2", "Allow a session", "Start on both devices. Advertisements carry the service UUID only. Nearby devices are not authenticated until a signed exchange succeeds.")
+            GuideStep("3", "Check coverage", "Recent cellular alerts with a measured receiver fix share the tower identity, signal, type, severity, time and grid-snapped position. No fix means no new location observation.")
+            GuideStep("4", "Interpret cautiously", "Three distinct peers and adequate geometry are required for an estimate. Accuracy is uncalibrated. No observations cannot establish a clear area.")
             Spacer(modifier = Modifier.height(32.dp))
         }
     }
@@ -1053,7 +1039,7 @@ private fun GuideStep(number: String, title: String, description: String) {
 }
 
 // Utility functions
-// formatTimestamp removed — use TimeFormatUtils.formatTimestampShort()
+// formatTimestamp removed - use TimeFormatUtils.formatTimestampShort()
 
 private fun formatLastSeen(lastSeen: Long): String {
     val now = System.currentTimeMillis()

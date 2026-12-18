@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -36,7 +36,7 @@ import javax.inject.Inject
  *
  * Detection flow:
  *   1. Check if DIAG interface is available (root + /dev/diag)
- *   2. Open DIAG device if not already open
+ *   2. Open the DIAG device for one bounded batch
  *   3. Read raw baseband messages
  *   4. Parse HDLC frames and validate CRC
  *   5. Extract log messages and analyze for threats
@@ -48,16 +48,18 @@ class DiagBasedDetector @Inject constructor(
 ) : ThreatDetector {
 
     companion object {
+        @Volatile var lastReceived: Long? = null
+            private set
         private const val TAG = "DiagBasedDetector"
 
-        /** Score for A5/0 (no encryption) — critical threat */
-        private const val SCORE_CIPHER_A5_0 = 0.95
+        /** Score for A5/0 (no encryption) - critical threat */
+        private const val SCORE_CIPHER_A5_0 = 9.5
 
-        /** Score for A5/1 or A5/2 (weak encryption) — high threat */
-        private const val SCORE_CIPHER_WEAK = 0.80
+        /** Score for A5/1 or A5/2 (weak encryption) - high threat */
+        private const val SCORE_CIPHER_WEAK = 8.0
 
         /** Score for protocol anomalies (IMSI request, auth reject) */
-        private const val SCORE_PROTOCOL_ANOMALY = 0.70
+        private const val SCORE_PROTOCOL_ANOMALY = 7.0
     }
 
     override val type: ThreatType = ThreatType.CIPHER_ANOMALY
@@ -66,25 +68,13 @@ class DiagBasedDetector @Inject constructor(
         cells: List<CellTower>,
         history: List<CellTower>
     ): DetectionResult? {
-        if (!diagBridge.isAvailable) {
-            return null
-        }
-
-        // Open the DIAG device if needed
-        if (!diagBridge.isOpen) {
-            if (!diagBridge.open()) {
-                Log.w(TAG, "Failed to open DIAG device")
-                return null
-            }
-        }
-
-        // Read a batch of raw DIAG data
-        val rawData = diagBridge.read() ?: return null
+        val rawData = diagBridge.readBatch() ?: return null
         if (rawData.isEmpty()) return null
 
         // De-frame device-level wrapper to get individual elements
         val elements = parser.parseRawDeviceData(rawData)
         if (elements.isEmpty()) return null
+        lastReceived = android.os.SystemClock.elapsedRealtime()
 
         val findings = mutableListOf<Finding>()
 
@@ -120,12 +110,14 @@ class DiagBasedDetector @Inject constructor(
 
         // Return the highest-severity finding
         val worst = findings.maxBy { it.score }
+        val cipher = worst.details["cipher_algorithm"]
         return DetectionResult(
-            threatType = ThreatType.CIPHER_ANOMALY,
+            threatType = if (cipher != null) ThreatType.CIPHER_ANOMALY else ThreatType.REGISTRATION_FAILURE,
             score = worst.score,
             confidence = worst.confidence,
             summary = worst.summary,
-            details = worst.details,
+            details = worst.details + if (cipher != null) mapOf("cipher" to cipher, "cipherConfirmed" to "true")
+                else mapOf("protocolOnly" to "true", "observedFailure" to "false", "targetUnresolved" to "true"),
         )
     }
 

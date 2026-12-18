@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -132,13 +132,13 @@ import org.osmdroid.views.overlay.Polyline
 @Composable
 fun SweepModeScreen(
     onBack: () -> Unit = {},
-    sweepViewModel: SweepModeViewModel = hiltViewModel(),
-    meshViewModel: MeshViewModel = hiltViewModel()
+    sweepViewModel: SweepModeViewModel = hiltViewModel()
 ) {
     val uiState by sweepViewModel.uiState.collectAsState()
-    val meshState by meshViewModel.uiState.collectAsState()
-    val coopEnabled by meshViewModel.isCooperativeEnabled.collectAsState()
-
+    androidx.lifecycle.compose.LifecycleResumeEffect(sweepViewModel) {
+        sweepViewModel.session.show()
+        onPauseOrDispose { sweepViewModel.session.hide() }
+    }
     val heatMapPoints by sweepViewModel.heatMapPoints.collectAsState()
 
     val context = LocalContext.current
@@ -146,27 +146,11 @@ fun SweepModeScreen(
     var showMarkDialog by remember { mutableStateOf(false) }
     var heatMapEnabled by remember { mutableStateOf(false) }
 
-    // Bind mesh data into sweep VM
-    LaunchedEffect(Unit) {
-        sweepViewModel.bindProviders(
-            meshUiState = { meshViewModel.uiState.value },
-            cooperativeEnabled = { meshViewModel.isCooperativeEnabled.value },
-            userLocation = { Pair(0.0, 0.0) } // Updated by map/location service
-        )
-    }
-
-    // Auto-start sweep on screen entry
-    LaunchedEffect(Unit) {
-        if (!uiState.sweep.isActive) {
-            sweepViewModel.startSweep()
-        }
-    }
-
     // Haptic + toast when target located
     LaunchedEffect(uiState.targetLocatedCid) {
         val cid = uiState.targetLocatedCid ?: return@LaunchedEffect
         triggerHaptic(context)
-        Toast.makeText(context, "⚡ TARGET LOCATED — CID $cid", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, "Uncalibrated estimate - CID $cid", Toast.LENGTH_LONG).show()
         kotlinx.coroutines.delay(3000)
         sweepViewModel.clearTargetLocated()
     }
@@ -223,7 +207,7 @@ fun SweepModeScreen(
                     shape = MaterialTheme.shapes.medium
                 ) {
                     Text(
-                        text = "⚡ TARGET LOCATED — CID ${uiState.targetLocatedCid}",
+                        text = "Uncalibrated estimate - CID ${uiState.targetLocatedCid}",
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
@@ -247,7 +231,7 @@ fun SweepModeScreen(
 
             // Map attribution
             Text(
-                text = "© OpenStreetMap · © CARTO",
+                text = com.bp22intel.edgesentinel.ui.map.OfflineMbtilesManager.pack.value?.attribution ?: "© OpenStreetMap contributors",
                 style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary.copy(alpha = 0.5f),
                 modifier = Modifier
@@ -385,22 +369,15 @@ private fun SweepMapView(
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasCenteredOnce by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        Configuration.getInstance().load(
-            context,
-            context.getSharedPreferences("osmdroid", android.content.Context.MODE_PRIVATE)
-        )
-        Configuration.getInstance().userAgentValue = EDGE_SENTINEL_USER_AGENT
-    }
-
     val mapView = remember {
+        com.bp22intel.edgesentinel.ui.map.ensureOsmdroidConfigured(context)
         MapView(context).apply {
             applyEdgeSentinelMapStyle()
             setMultiTouchControls(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             setBackgroundColor(0xFF0D1117.toInt())
-            minZoomLevel = 3.0
-            maxZoomLevel = 19.0
+
+
             controller.setZoom(15.0)
         }
     }
@@ -434,29 +411,6 @@ private fun SweepMapView(
 
         val hasValidUserLocation = isValidCoordinate(uiState.userLat, uiState.userLng)
 
-        // Coverage polygon (connecting peer positions)
-        val polygonPoints = mutableListOf<GeoPoint>()
-        if (hasValidUserLocation) {
-            polygonPoints.add(GeoPoint(uiState.userLat, uiState.userLng))
-        }
-        // For peers with known positions from observations
-        uiState.targets.flatMap { it.observations }
-            .distinctBy { it.deviceId }
-            .forEach { obs ->
-                if (isValidCoordinate(obs.latCoarse, obs.lngCoarse)) {
-                    polygonPoints.add(GeoPoint(obs.latCoarse, obs.lngCoarse))
-                }
-            }
-        if (polygonPoints.size >= 3) {
-            val coveragePoly = Polygon(mapView).apply {
-                points = polygonPoints + polygonPoints.first() // Close polygon
-                fillPaint.color = 0x1006B6D4 // Very faint cyan fill
-                outlinePaint.color = 0x4006B6D4 // Faint cyan outline
-                outlinePaint.strokeWidth = 2f
-            }
-            mapView.overlays.add(coveragePoly)
-        }
-
         // Observation lines (peer to tower)
         uiState.targets.forEach { target ->
             val estLat = target.estimatedLat
@@ -486,38 +440,12 @@ private fun SweepMapView(
             if (target.hasEstimate && estLat != null && estLng != null && isValidCoordinate(estLat, estLng)) {
                 val towerPoint = GeoPoint(estLat, estLng)
 
-                // Accuracy ring
-                val accuracy = target.accuracyMeters ?: 500.0
-                val ring = Polygon.pointsAsCircle(towerPoint, accuracy)
-                val accuracyPoly = Polygon(mapView).apply {
-                    points = ring
-                    fillPaint.color = when (target.accuracyColor) {
-                        AccuracyTier.HIGH -> 0x1510B981   // Green
-                        AccuracyTier.MEDIUM -> 0x15F59E0B  // Yellow
-                        AccuracyTier.LOW -> 0x15EF4444     // Red
-                        AccuracyTier.UNKNOWN -> 0x10FFFFFF
-                    }
-                    outlinePaint.color = when (target.accuracyColor) {
-                        AccuracyTier.HIGH -> 0x4010B981.toInt()
-                        AccuracyTier.MEDIUM -> 0x40F59E0B
-                        AccuracyTier.LOW -> 0x40EF4444
-                        AccuracyTier.UNKNOWN -> 0x20FFFFFF
-                    }
-                    outlinePaint.strokeWidth = 2f
-                }
-                mapView.overlays.add(accuracyPoly)
-
-                // Tower marker
-                val towerSize = when {
-                    accuracy > 500 -> 56
-                    accuracy > 200 -> 44
-                    else -> 36
-                }
+                val towerSize = 44
                 val towerMarker = Marker(mapView).apply {
                     position = towerPoint
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                     title = "CID ${target.cid}"
-                    snippet = "±${accuracy.toInt()}m • ${target.participatingDevices} devices"
+                    snippet = "Uncalibrated • ${target.participatingDevices} devices"
                     icon = BitmapDrawable(
                         context.resources,
                         createTowerBitmap(target, towerSize)
@@ -728,6 +656,9 @@ private fun SweepBottomPanel(
             }
         }
 
+        if (!uiState.meshActive) Text("No coverage. Start an enrolled session in Mesh first.", color = StatusSuspicious)
+        else if (uiState.peers.isEmpty()) Text("No authenticated peers. No cooperative coverage.", color = StatusSuspicious)
+        else if (!uiState.userLat.isFinite()) Text("Waiting for a fresh receiver fix. Marking disabled.", color = StatusSuspicious)
         // Scrollable content
         LazyColumn(
             modifier = Modifier
@@ -738,7 +669,7 @@ private fun SweepBottomPanel(
         ) {
             // Target cards
             if (uiState.targets.isNotEmpty()) {
-                items(uiState.targets, key = { it.cid }) { target ->
+                items(uiState.targets, key = { it.identity }) { target ->
                     TargetCard(target = target)
                 }
             } else if (uiState.sweep.isActive) {
@@ -748,7 +679,7 @@ private fun SweepBottomPanel(
                         colors = CardDefaults.cardColors(containerColor = SurfaceVariant)
                     ) {
                         Text(
-                            text = "Scanning for suspicious towers...",
+                            text = "Waiting for fresh peer observations. No negative finding can be inferred.",
                             modifier = Modifier.padding(16.dp),
                             color = TextSecondary,
                             fontFamily = FontFamily.Monospace,
@@ -793,6 +724,7 @@ private fun SweepBottomPanel(
 
                     OutlinedButton(
                         onClick = onMarkLocation,
+                        enabled = uiState.meshActive && uiState.peers.isNotEmpty() && !uiState.sweep.isPaused && uiState.userLat.isFinite() && uiState.userLng.isFinite(),
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = AccentBlue
@@ -877,7 +809,7 @@ private fun TargetCard(target: SweepTarget) {
                 ) {
                     Text(
                         text = when {
-                            target.accuracyMeters == null -> "?"
+                            target.accuracyMeters == null -> "Uncalibrated"
                             else -> "±${target.accuracyMeters.toInt()}m"
                         },
                         color = accentColor,

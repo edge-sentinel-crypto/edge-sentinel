@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,8 @@
  */
 
 package com.bp22intel.edgesentinel.detection.wifi
+
+import kotlinx.coroutines.flow.first
 
 import com.bp22intel.edgesentinel.data.local.dao.BssidSightingDao
 import com.bp22intel.edgesentinel.data.local.dao.TrustedNetworkDao
@@ -40,7 +42,7 @@ data class WifiDetectionResult(
  * - SSID spoofing (APs mimicking well-known network names)
  * - Karma/MANA attacks (APs matching many probe-request SSIDs)
  *
- * All detection is LOCAL — no data ever leaves the device.
+ * All detection is LOCAL - no data ever leaves the device.
  */
 @Singleton
 class WifiThreatDetector @Inject constructor(
@@ -120,6 +122,7 @@ class WifiThreatDetector @Inject constructor(
         trustedBssids: Set<String> = emptySet(),
         trustedSsids: Set<String> = emptySet()
     ): List<WifiDetectionResult> {
+        val history = history.filter { it !== current && it.timestamp < current.timestamp }
         val results = mutableListOf<WifiDetectionResult>()
 
         detectEvilTwins(current, trustedSsids, history)?.let { results.addAll(it) }
@@ -145,9 +148,9 @@ class WifiThreatDetector @Inject constructor(
             when {
                 // Only suppress if every involved BSSID is explicitly trusted
                 allBssidsTrusted -> null
+                isSecurityDowngradeAnomaly -> result
                 // Preserve open+secured Evil Twin / security-downgrade threats on trusted SSIDs
                 allSsidsTrusted && !isSecurityDowngradeAnomaly -> null
-                isSecurityDowngradeAnomaly -> result
                 // Some involved APs are trusted - reduce score
                 involvedBssids.any { it in trustedBssids } ||
                     involvedSsids.any { it in trustedSsids } -> result.copy(
@@ -168,8 +171,11 @@ class WifiThreatDetector @Inject constructor(
         history: List<WifiScanSnapshot>,
         disconnectTimestamps: List<Long> = emptyList()
     ): List<WifiDetectionResult> {
-        val trustedBssids = trustedNetworkDao.getAllTrustedBssids().toSet()
-        val trustedSsids = trustedNetworkDao.getAllTrustedSsids().toSet()
+        val entries = trustedNetworkDao.getAllTrusted().first()
+        val trustedBssids = current.accessPoints.filter { ap ->
+            entries.any { it.ssid == ap.ssid && it.bssid == ap.trustKey }
+        }.map { it.bssid }.toSet()
+        val trustedSsids = entries.filter { it.bssid == "ssid-trust:${it.ssid}" }.map { it.ssid }.toSet()
         return analyze(current, history, disconnectTimestamps, trustedBssids, trustedSsids)
     }
 
@@ -180,7 +186,7 @@ class WifiThreatDetector @Inject constructor(
      * When [trustedSsids] contains an SSID, the "multiple BSSIDs" heuristic
      * is skipped (mesh networks are expected). However, security anomalies
      * (e.g., open AP among secured ones) are still flagged even for trusted
-     * SSIDs — an attacker could spoof a trusted network name.
+     * SSIDs - an attacker could spoof a trusted network name.
      */
     /**
      * NF3/N5: per-(SSID, BSSID) sighting record. Replaces the old per-SSID
@@ -203,6 +209,17 @@ class WifiThreatDetector @Inject constructor(
      * `wifi_bssid_sightings` ([loadPersistedSightings]/[persistSightings]), so
      * it survives process restarts. Panic wipe deletes the table.
      */
+    private var discardThrough = Long.MIN_VALUE
+
+    fun resetSightings() = synchronized(bssidRecords) {
+        discardThrough = System.currentTimeMillis()
+        bssidRecords.clear()
+        dirtyKeys.clear()
+        removedKeys.clear()
+        loaded = false
+        sessionId = System.nanoTime()
+    }
+
     private val bssidRecords = HashMap<String, BssidRecord>()
     private val dirtyKeys = HashSet<String>()
     private val removedKeys = HashSet<String>()
@@ -259,6 +276,7 @@ class WifiThreatDetector @Inject constructor(
 
     /** Counts every (SSID, BSSID) in [snap] once for this scan. */
     private fun recordSnapshot(snap: WifiScanSnapshot) {
+        if (snap.timestamp <= discardThrough) return
         val ts = snap.timestamp
         for (ap in snap.accessPoints) {
             if (ap.ssid.isBlank()) continue
@@ -366,7 +384,7 @@ class WifiThreatDetector @Inject constructor(
                     "Mixed security: ${securityTypes.joinToString { it.label }}"
                 if (isTrustedSsid) {
                     indicators["trusted_anomaly"] =
-                        "⚠ Trusted network '$ssid' has an unexpected open AP — possible spoofing"
+                        "⚠ Trusted network '$ssid' has an unexpected open AP - possible spoofing"
                 }
             }
 
@@ -440,7 +458,7 @@ class WifiThreatDetector @Inject constructor(
             // Open network at strong signal is more suspicious
             if (ap.securityType == SecurityType.OPEN) {
                 score += 1.0
-                indicators["open_network"] = "No encryption — potential honeypot"
+                indicators["open_network"] = "No encryption - potential honeypot"
             }
 
             // Very strong signal
@@ -455,7 +473,7 @@ class WifiThreatDetector @Inject constructor(
                     threatType = WifiThreatType.ROGUE_AP,
                     score = score,
                     confidence = scoreToConfidence(score),
-                    summary = "New AP '${ap.ssid.ifBlank { "(hidden)" }}' at ${ap.signalStrength} dBm — not in observation history",
+                    summary = "New AP '${ap.ssid.ifBlank { "(hidden)" }}' at ${ap.signalStrength} dBm - not in observation history",
                     details = indicators,
                     involvedAps = listOf(ap)
                 )
@@ -471,7 +489,7 @@ class WifiThreatDetector @Inject constructor(
      */
     private fun detectDeauthAttack(disconnectTimestamps: List<Long>): WifiDetectionResult? {
         val now = System.currentTimeMillis()
-        val recentDisconnects = disconnectTimestamps.filter { now - it < DEAUTH_WINDOW_MS }
+        val recentDisconnects = disconnectTimestamps.filter { now - it in 0 until DEAUTH_WINDOW_MS }.distinct()
 
         if (recentDisconnects.size < DEAUTH_MIN_EVENTS) return null
 
@@ -487,14 +505,14 @@ class WifiThreatDetector @Inject constructor(
         // Very rapid disconnects are more suspicious
         if (count >= 5) {
             score += 1.0
-            indicators["rapid_cycle"] = "High-frequency cycling suggests active deauthentication frames"
+            indicators["rapid_cycle"] = "Rapid disconnect sequence. Frame cause unavailable."
         }
 
         return WifiDetectionResult(
             threatType = WifiThreatType.DEAUTH_ATTACK,
             score = score,
             confidence = scoreToConfidence(score),
-            summary = "$count rapid WiFi disconnections in ${windowSec}s — possible deauth attack",
+            summary = "$count rapid WiFi disconnections in ${windowSec}s - disconnect burst, cause unknown",
             details = indicators
         )
     }
@@ -519,12 +537,12 @@ class WifiThreatDetector @Inject constructor(
 
             if (ap.securityType == SecurityType.OPEN) {
                 score += 1.5
-                indicators["open_network"] = "Open network — no authentication required"
+                indicators["open_network"] = "Open network - no authentication required"
             }
 
             if (ap.signalStrength > -50) {
                 score += 0.5
-                indicators["strong_signal"] = "${ap.signalStrength} dBm — unusually strong"
+                indicators["strong_signal"] = "${ap.signalStrength} dBm - unusually strong"
             }
 
             if (score >= 1.0) {
@@ -547,7 +565,7 @@ class WifiThreatDetector @Inject constructor(
 
     /**
      * Karma/MANA Attack: Detects APs that appear to respond to many different
-     * SSIDs — a hallmark of KARMA/MANA rogue AP tools. Identified by a single
+     * SSIDs - a hallmark of KARMA/MANA rogue AP tools. Identified by a single
      * BSSID advertising multiple distinct SSIDs across scan history.
      */
     private fun detectKarmaAttack(
@@ -586,7 +604,7 @@ class WifiThreatDetector @Inject constructor(
                     threatType = WifiThreatType.KARMA_ATTACK,
                     score = score,
                     confidence = scoreToConfidence(score),
-                    summary = "AP $bssid has advertised ${ssids.size} different SSIDs — possible KARMA/MANA attack",
+                    summary = "AP $bssid has advertised ${ssids.size} different SSIDs - possible KARMA/MANA attack",
                     details = indicators,
                     involvedAps = listOf(currentAp)
                 )
@@ -615,3 +633,6 @@ class WifiThreatDetector @Inject constructor(
             "Potential evil twin: '$ssid' seen from $bssidCount different BSSIDs"
     }
 }
+
+// Store scope in the existing key column. Legacy bare BSSID rows have no security evidence.
+internal val ObservedAp.trustKey: String get() = "ap:${bssid.uppercase()}:${securityType.name}"

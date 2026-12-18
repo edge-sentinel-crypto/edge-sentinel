@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -99,7 +99,7 @@ object Routes {
 }
 
 /**
- * Bottom navigation — 4 primary tabs only.
+ * Bottom navigation - 4 primary tabs only.
  * Sensor-specific screens (Cell, WiFi, BLE, Network, Mesh, Baseline) are
  * accessible from the Dashboard sensor icons and from Settings.
  */
@@ -240,12 +240,24 @@ fun EdgeSentinelNavHost(
 
             composable(Routes.TRAVEL) {
                 val viewModel: TravelModeViewModel = hiltViewModel()
+                androidx.lifecycle.compose.LifecycleResumeEffect(viewModel) {
+                    viewModel.refresh()
+                    onPauseOrDispose { }
+                }
                 val travelState by viewModel.travelState.collectAsStateWithLifecycle()
                 val checkedItems by viewModel.checkedItems.collectAsStateWithLifecycle()
                 val exportError by viewModel.exportError.collectAsStateWithLifecycle()
                 val wipeError by viewModel.wipeError.collectAsStateWithLifecycle()
                 val isWiping by viewModel.isWiping.collectAsStateWithLifecycle()
                 val isExporting by viewModel.isExporting.collectAsStateWithLifecycle()
+                val verified by viewModel.verified.collectAsStateWithLifecycle()
+                verified?.let { archive ->
+                    androidx.compose.material3.AlertDialog(onDismissRequest = { viewModel.verified.value = null },
+                        title = { androidx.compose.material3.Text("Verified encrypted trip export") },
+                        text = { androidx.compose.material3.Text(archive.counts.entries.joinToString("\n") { "${it.key}: ${it.value}" }) },
+                        confirmButton = { androidx.compose.material3.TextButton(onClick = viewModel::shareVerified) { androidx.compose.material3.Text("Share") } },
+                        dismissButton = { androidx.compose.material3.TextButton(onClick = { viewModel.verified.value = null }) { androidx.compose.material3.Text("Cancel") } })
+                }
                 TravelModeScreen(
                     isWiping = isWiping,
                     isExporting = isExporting,
@@ -299,6 +311,7 @@ fun EdgeSentinelNavHost(
             composable(Routes.THREAT_MAP) {
                 PermissionGate(
                     permissions = listOf(
+                        android.Manifest.permission.ACCESS_COARSE_LOCATION,
                         android.Manifest.permission.ACCESS_FINE_LOCATION
                     ),
                     icon = Icons.Filled.Map,
@@ -324,6 +337,7 @@ fun EdgeSentinelNavHost(
 
             composable(Routes.WIFI) {
                 val wifiPerms = buildList {
+                    add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
                     add(android.Manifest.permission.ACCESS_FINE_LOCATION)
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
                         add(android.Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -348,6 +362,7 @@ fun EdgeSentinelNavHost(
                         add(android.Manifest.permission.BLUETOOTH_SCAN)
                         add(android.Manifest.permission.BLUETOOTH_CONNECT)
                     }
+                    add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
                     add(android.Manifest.permission.ACCESS_FINE_LOCATION)
                 }
                 PermissionGate(
@@ -376,6 +391,7 @@ fun EdgeSentinelNavHost(
                         add(android.Manifest.permission.BLUETOOTH_CONNECT)
                         add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
                     }
+                    add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
                     add(android.Manifest.permission.ACCESS_FINE_LOCATION)
                 }
                 PermissionGate(
@@ -427,6 +443,7 @@ fun EdgeSentinelNavHost(
                         add(android.Manifest.permission.BLUETOOTH_CONNECT)
                         add(android.Manifest.permission.BLUETOOTH_ADVERTISE)
                     }
+                    add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
                     add(android.Manifest.permission.ACCESS_FINE_LOCATION)
                 }
                 PermissionGate(

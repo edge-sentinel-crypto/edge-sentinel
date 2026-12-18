@@ -167,15 +167,15 @@ class Round4Test {
 
     @Test fun travelWipe_deletesAllPromisedTables() {
         val executed = mutableListOf<Pair<String, Array<Any>>>()
-        val errors = mutableListOf<String>()
-        val n = DataWipeManager.runTravelWipe(1234L, errors) { sql, args -> executed += sql to args }
-        assertTrue(errors.isEmpty())
-        assertEquals(DataWipeManager.TRAVEL_WIPE_SQL.size, n)
+        val trip = com.bp22intel.edgesentinel.travel.TripScope("test", 1234L, 4321L)
+        DataWipeManager.runTravelWipe(trip) { sql, args -> executed += sql to args }
+        assertEquals(DataWipeManager.TRAVEL_WIPE_SQL.size, executed.size)
+        assertTrue(executed.first().first.contains("alert_id IN (SELECT id FROM alerts"))
         val byTable = executed.associate { (sql, args) ->
             Regex("""DELETE FROM (\w+) WHERE (\w+) >= \?""").find(sql)!!.groupValues.let { it[1] to it[2] }
-                .also { assertEquals(1234L, args.single()) }
+                .also { args.toList().chunked(2).forEach { assertEquals(listOf(1234L, 4321L), it) } }
         }
-        for (t in listOf("alerts", "scans", "cells", "estimated_tower_positions", "baselines", "ble_devices"))
+        for (t in listOf("alert_feedback", "alerts", "scans", "cells", "estimated_tower_positions", "baselines", "ble_devices", "wifi_bssid_sightings", "trusted_networks"))
             assertTrue("travel wipe must delete $t", t in byTable)
         assertEquals("cells must be deleted by last_seen", "last_seen", byTable["cells"])
         // Every table/column exists in the exported v10 schema.
@@ -186,14 +186,15 @@ class Round4Test {
             val createSql = Regex("\"createSql\": \"([^\"]+)\"").find(schema, start)!!.groupValues[1]
             assertTrue("$table.$col missing", createSql.contains("`$col`"))
         }
-        assertEquals(0, DataWipeManager.runTravelWipe(0L, errors) { _, _ -> fail() })
+        assertNull(com.bp22intel.edgesentinel.travel.TravelModeState().scope())
     }
 
-    @Test fun travelWipe_failureOfOneTableIsRecordedAndOthersStillRun() {
-        val errors = mutableListOf<String>()
-        val n = DataWipeManager.runTravelWipe(5L, errors) { sql, _ -> if (sql.contains("baselines")) error("boom") }
-        assertEquals(DataWipeManager.TRAVEL_WIPE_SQL.size - 1, n)
-        assertEquals(1, errors.size)
+    @Test fun travelWipe_failureAbortsTransaction() {
+        val trip = com.bp22intel.edgesentinel.travel.TripScope("test", 1L, 5L)
+        val failure = runCatching { DataWipeManager.runTravelWipe(trip) { sql, _ ->
+            if (sql.contains("baselines")) error("boom")
+        } }.exceptionOrNull()
+        assertEquals("boom", failure?.message)
     }
 
     @Test fun migration9to10_matchesExportedSchema() {

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -63,7 +63,7 @@ class DemoDataGenerator @Inject constructor() {
                 threatType = ThreatType.FAKE_BTS,
                 severity = ThreatLevel.THREAT,
                 confidence = Confidence.HIGH,
-                summary = "Suspected IMSI catcher detected — abnormally strong signal (-35 dBm) " +
+                summary = "Suspected IMSI catcher detected - abnormally strong signal (-35 dBm) " +
                     "from unknown cell tower (CID 91442)",
                 details = """{"strong_signal":"Signal -35 dBm exceeds threshold (-50 dBm)","unknown_cid":"Cell ID 91442 not in observation history","missing_neighbors":"Only 1 cell visible; historical average is 4.2 per LAC"}"""
             ),
@@ -78,14 +78,14 @@ class DemoDataGenerator @Inject constructor() {
                 threatType = ThreatType.TRACKING_PATTERN,
                 severity = ThreatLevel.SUSPICIOUS,
                 confidence = Confidence.MEDIUM,
-                summary = "Rapid cell reselection with unknown LAC values — possible tracking",
+                summary = "Rapid cell reselection with unknown LAC values - possible tracking",
                 details = """{"unknown_lac":"LAC/TAC values not seen before: 41023, 41099","rapid_reselection":"5 distinct LAC/TAC values in last 5 minutes (threshold: 3)"}"""
             ),
             AlertTemplate(
                 threatType = ThreatType.SILENT_SMS,
                 severity = ThreatLevel.THREAT,
                 confidence = Confidence.MEDIUM,
-                summary = "Silent SMS (Type-0) detected — device may be under location tracking",
+                summary = "Silent SMS (Type-0) detected - device may be under location tracking",
                 details = """{"type":"Type-0 SMS (silent ping)","protocol_id":"0x40"}"""
             ),
             AlertTemplate(
@@ -147,7 +147,7 @@ class DemoDataGenerator @Inject constructor() {
         val legitimateCells = US_CARRIERS.take(4).mapIndexed { index, carrier ->
             CellTower(
                 id = (index + 1).toLong(),
-                cid = 10000 + Random.nextInt(1000, 90000),
+                cid = 10000L + Random.nextInt(1000, 90000),
                 lacTac = 20000 + (index * 100),
                 mcc = carrier.mcc,
                 mnc = carrier.mnc,

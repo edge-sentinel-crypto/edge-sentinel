@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -25,11 +25,11 @@ import kotlin.math.sqrt
  * Real towers are permanent infrastructure with stable, predictable behavior.
  * IMSI catchers betray themselves through HOW they appear and behave over time:
  *
- * 1. **Transient towers** — appear suddenly, vanish within minutes/hours
- * 2. **Cell ID cycling while stationary** — rapid serving cell changes when user isn't moving
- * 3. **Tower appearance schedule** — only visible during certain hours (operational window)
- * 4. **Rapid neighbor list changes** — RF environment manipulation at a fixed location
- * 5. **Signal strength instability** — erratic RSRP/RSSI from unstable power control
+ * 1. **Transient towers** - appear suddenly, vanish within minutes/hours
+ * 2. **Cell ID cycling while stationary** - rapid serving cell changes when user isn't moving
+ * 3. **Tower appearance schedule** - only visible during certain hours (operational window)
+ * 4. **Rapid neighbor list changes** - RF environment manipulation at a fixed location
+ * 5. **Signal strength instability** - erratic RSRP/RSSI from unstable power control
  *
  * This detector is @Singleton so internal ring buffers persist across scans,
  * building up temporal context over the lifetime of the app process.
@@ -100,7 +100,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
     }
 
     // -------------------------------------------------------------------------
-    // Internal state — persists across analyze() calls within the Singleton
+    // Internal state - persists across analyze() calls within the Singleton
     // -------------------------------------------------------------------------
 
     /**
@@ -108,14 +108,14 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
      * and the hours-of-day in which this cell has been observed.
      */
     private data class CellObservation(
-        val cid: Int,
+        val cid: Long,
         val lacTac: Int,
         val mcc: Int,
         val mnc: Int,
         var firstObserved: Long,
         var lastObserved: Long,
         var scanCount: Int = 0,
-        /** Set of (dayOfYear * 24 + hourOfDay) values — tracks which hours this cell was seen. */
+        /** Set of (dayOfYear * 24 + hourOfDay) values - tracks which hours this cell was seen. */
         val activeHours: MutableSet<Int> = mutableSetOf(),
         /** Set of distinct calendar days (dayOfYear) this cell was observed. */
         val activeDays: MutableSet<Int> = mutableSetOf(),
@@ -127,13 +127,13 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
 
     /** Serving cell change record. */
     private data class ServingCellEvent(
-        val cid: Int,
+        val cid: String,
         val timestamp: Long
     )
 
     /** Neighbor list snapshot. */
     private data class NeighborSnapshot(
-        val cids: Set<Int>,
+        val cids: Set<String>,
         val timestamp: Long
     )
 
@@ -167,25 +167,42 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
     // analyze()
     // -------------------------------------------------------------------------
 
+    private val reported = linkedMapOf<String, Long>()
+
     override suspend fun analyze(
         cells: List<CellTower>,
         history: List<CellTower>
-    ): DetectionResult? = synchronized(stateLock) {
-        if (cells.isEmpty()) return@synchronized null
+    ): DetectionResult? = analyzeMotion(cells, history, null)
+
+    private var lastSubscription: Int? = null
+    private var lastCapture = Long.MIN_VALUE
+
+    internal fun analyzeMotion(cells: List<CellTower>, history: List<CellTower>, moving: Boolean?, subscriptionId: Int = -1): DetectionResult? = synchronized(stateLock) {
+        val capture = cells.maxOfOrNull { it.lastSeen } ?: return@synchronized null
+        if (subscriptionId != lastSubscription) {
+            cellObservations.clear()
+            servingCellHistory.clear()
+            neighborSnapshots.clear()
+            signalHistory.clear()
+            reported.clear()
+            lastPositionTime = 0
+            lastCapture = Long.MIN_VALUE
+            lastSubscription = subscriptionId
+        }
+        if (capture <= lastCapture) return@synchronized null
+        lastCapture = capture
 
         val now = System.currentTimeMillis()
         val indicators = mutableMapOf<String, String>()
         var score = 0.0
 
+        val isStationary = moving?.not() ?: inferStationary(cells)
         // Update user position from current cells (use first cell with GPS)
         cells.firstOrNull { it.latitude != null && it.longitude != null }?.let { cell ->
             lastLatitude = cell.latitude
             lastLongitude = cell.longitude
             lastPositionTime = now
         }
-
-        // Determine if user is stationary by checking position delta
-        val isStationary = inferStationary(cells)
 
         // Update internal observation state
         val currentCids = cells.map { cellKey(it) }.toSet()
@@ -278,7 +295,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
     // -------------------------------------------------------------------------
 
     private fun cellKey(cell: CellTower): String =
-        "${cell.mcc}:${cell.mnc}:${cell.lacTac}:${cell.cid}"
+        cell.identity.key
 
     private fun updateObservations(cells: List<CellTower>, now: Long) {
         val calendar = java.util.Calendar.getInstance().apply { timeInMillis = now }
@@ -304,7 +321,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
             obs.activeDays.add(dayOfYear)
         }
 
-        // Enforce max tracked cells (LRU — LinkedHashMap with accessOrder=true)
+        // Enforce max tracked cells (LRU - LinkedHashMap with accessOrder=true)
         while (cellObservations.size > MAX_TRACKED_CELLS) {
             val eldest = cellObservations.entries.iterator().next()
             cellObservations.remove(eldest.key)
@@ -312,22 +329,21 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
     }
 
     private fun updateServingCell(cells: List<CellTower>, now: Long) {
-        // The first cell in the list is typically the serving/registered cell
-        val serving = cells.firstOrNull() ?: return
+        val serving = cells.singleOrNull { it.isRegistered } ?: return
         val lastServing = servingCellHistory.lastOrNull()
 
         // Only record if the serving cell changed
-        if (lastServing == null || lastServing.cid != serving.cid) {
+        if (lastServing == null || lastServing.cid != serving.identity.key) {
             if (servingCellHistory.size >= MAX_SERVING_HISTORY) {
                 servingCellHistory.removeFirst()
             }
-            servingCellHistory.addLast(ServingCellEvent(serving.cid, now))
+            servingCellHistory.addLast(ServingCellEvent(serving.identity.key, now))
         }
     }
 
     private fun updateNeighborSnapshot(cells: List<CellTower>, now: Long) {
-        // Neighbors = all cells except the first (serving)
-        val neighborCids = cells.drop(1).map { it.cid }.toSet()
+        // Neighbors exclude every registered serving row.
+        val neighborCids = cells.filterNot { it.isRegistered }.map { it.identity.key }.toSet()
         if (neighborCids.isEmpty()) return
 
         if (neighborSnapshots.size >= NEIGHBOR_HISTORY_SIZE) {
@@ -359,7 +375,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
     // -------------------------------------------------------------------------
 
     /**
-     * Check 1: Transient towers — cells that appeared recently, lived briefly,
+     * Check 1: Transient towers - cells that appeared recently, lived briefly,
      * and are now gone. Classic IMSI catcher signature.
      */
     private fun detectTransientTowers(now: Long): List<String> {
@@ -373,7 +389,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
 
             // Tower existed briefly and has now vanished
             if (lifespan < TRANSIENT_LIFESPAN_MS &&
-                timeSinceLastSeen > VANISHED_GRACE_PERIOD_MS &&
+                timeSinceLastSeen in (VANISHED_GRACE_PERIOD_MS + 1)..TRANSIENT_LIFESPAN_MS &&
                 obs.missedScans >= MIN_SCANS_TO_CONFIRM_GONE &&
                 obs.scanCount >= 2 // Must have been seen at least twice (not a glitch)
             ) {
@@ -483,7 +499,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
         return contribution to
             "$lowSimilarityCount dramatic neighbor list changes detected " +
             "(worst Jaccard similarity: ${"%.2f".format(worstSimilarity)}) " +
-            "— RF environment may be manipulated"
+            "- RF environment may be manipulated"
     }
 
     /**
@@ -508,7 +524,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
                 results.add(
                     "CID ${cell.cid} signal stddev=${"%.1f".format(stddev)}dBm " +
                         "over ${values.size} samples (threshold: ${SIGNAL_STDDEV_THRESHOLD}dBm) " +
-                        "— unstable power control"
+                        "- unstable power control"
                 )
             }
         }
@@ -518,7 +534,7 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
 
     /**
      * Cross-reference the `history` parameter for cells that were seen briefly
-     * in the past and are now gone — adds confidence to transient detection.
+     * in the past and are now gone - adds confidence to transient detection.
      */
     private fun detectHistoryTransients(
         history: List<CellTower>,
@@ -526,19 +542,27 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
     ): List<String> {
         val results = mutableListOf<String>()
 
+        reported.entries.removeAll { now - it.value > TRANSIENT_LIFESPAN_MS }
+        val lat = lastLatitude ?: return emptyList()
+        val lon = lastLongitude ?: return emptyList()
+        if (now - lastPositionTime > 60_000) return emptyList()
         for (cell in history) {
+            if (cell.latitude == null || cell.longitude == null ||
+                haversineMeters(lat, lon, cell.latitude, cell.longitude) > 500) continue
             val lifespan = cell.lastSeen - cell.firstSeen
             val timeSinceLastSeen = now - cell.lastSeen
 
             // Brief lifespan, gone for a while, seen a few times
             if (lifespan in 1..TRANSIENT_LIFESPAN_MS &&
-                timeSinceLastSeen > VANISHED_GRACE_PERIOD_MS * 2 &&
+                timeSinceLastSeen in (VANISHED_GRACE_PERIOD_MS * 2 + 1)..TRANSIENT_LIFESPAN_MS &&
                 cell.timesSeen in 2..10
             ) {
                 val key = cellKey(cell)
                 // Don't double-report if we already caught it internally
                 val obs = cellObservations[key]
-                if (obs?.flaggedTransient == true) continue
+                if (obs?.flaggedTransient == true || obs?.missedScans == 0 || reported[key] == cell.lastSeen) continue
+                reported[key] = cell.lastSeen
+                if (reported.size > MAX_TRACKED_CELLS) reported.remove(reported.keys.first())
 
                 val lifespanMin = lifespan / 60_000
                 results.add(
@@ -558,21 +582,20 @@ class TemporalAnomalyDetector @Inject constructor() : ThreatDetector {
 
     /**
      * Infer whether the user is stationary based on GPS coordinates from cells.
-     * Falls back to true if we don't have enough position data (conservative —
-     * triggers more checks, which is the safer default).
+     * Missing fixes are not positive evidence of a stationary handset.
      */
     private fun inferStationary(cells: List<CellTower>): Boolean {
         val currentPos = cells.firstOrNull { it.latitude != null && it.longitude != null }
-            ?: return true // No GPS → assume stationary (conservative)
+            ?: return false
 
-        val prevLat = lastLatitude ?: return true
-        val prevLon = lastLongitude ?: return true
+        val prevLat = lastLatitude ?: return false
+        val prevLon = lastLongitude ?: return false
 
-        if (lastPositionTime == 0L) return true
+        if (lastPositionTime == 0L) return false
 
         val now = System.currentTimeMillis()
         val elapsed = (now - lastPositionTime) / 1000.0
-        if (elapsed < 1.0) return true
+        if (elapsed < 1.0 || elapsed > 120) return false
 
         val distance = haversineMeters(
             prevLat, prevLon,

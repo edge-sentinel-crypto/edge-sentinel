@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -71,7 +71,7 @@ class ThreatMapViewModel @Inject constructor(
         towerPositionTracker.observeAllPositions()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    private val _userLocation = MutableStateFlow(Pair(0.0, 0.0))
+    private val _userLocation = MutableStateFlow(Double.NaN to Double.NaN)
     val userLocation: StateFlow<Pair<Double, Double>> = _userLocation.asStateFlow()
 
     private val _refreshNonce = MutableStateFlow(0L)
@@ -99,46 +99,51 @@ class ThreatMapViewModel @Inject constructor(
     }
 
     init {
-        startLocationUpdates()
         observeAlertsAndGeolocate()
     }
 
-    private fun startLocationUpdates() {
-        if (!hasLocationPermission()) {
-            _isLocationEnabled.value = false
-            return
+    private var visible = false
+    private var expiry: kotlinx.coroutines.Job? = null
+    val fixDescription = MutableStateFlow("Waiting for a fresh receiver fix")
+    private val providers = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: android.content.Intent) {
+            if (visible) registerProviders()
         }
-
-        try {
-            val provider = when {
-                locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) -> {
-                    LocationManager.GPS_PROVIDER
-                }
-                locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER) -> {
-                    LocationManager.NETWORK_PROVIDER
-                }
-                else -> {
-                    _isLocationEnabled.value = false
-                    return
-                }
-            }
-
-            locationManager.requestLocationUpdates(
-                provider,
-                LOCATION_UPDATE_MIN_TIME,
-                LOCATION_UPDATE_MIN_DISTANCE,
-                this
-            )
-
-            // Get last known location immediately
-            locationManager.getLastKnownLocation(provider)?.let { location ->
-                onLocationChanged(location)
-            }
-
-            _isLocationEnabled.value = true
-        } catch (e: SecurityException) {
-            _isLocationEnabled.value = false
+    }
+    fun resumeMap() {
+        if (visible) return
+        visible = true
+        androidx.core.content.ContextCompat.registerReceiver(context, providers,
+            android.content.IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION),
+            androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        registerProviders()
+    }
+    private fun forgetFix() {
+        _isLocationEnabled.value = false
+        _userLocation.value = Double.NaN to Double.NaN
+        fixDescription.value = "No fresh receiver fix"
+    }
+    fun pauseMap() {
+        if (!visible) return
+        visible = false
+        expiry?.cancel()
+        forgetFix()
+        context.unregisterReceiver(providers)
+        runCatching { locationManager.removeUpdates(this) }
+    }
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun registerProviders() {
+        forgetFix()
+        runCatching { locationManager.removeUpdates(this) }
+        if (!visible || !hasLocationPermission()) return
+        val fixes = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER).mapNotNull { provider ->
+            runCatching {
+                if (!locationManager.isProviderEnabled(provider)) return@runCatching null
+                locationManager.requestLocationUpdates(provider, LOCATION_UPDATE_MIN_TIME, LOCATION_UPDATE_MIN_DISTANCE, this)
+                locationManager.getLastKnownLocation(provider)
+            }.getOrNull()
         }
+        fixes.maxByOrNull { it.elapsedRealtimeNanos }?.let(::onLocationChanged)
     }
 
     private fun observeAlertsAndGeolocate() {
@@ -186,6 +191,18 @@ class ThreatMapViewModel @Inject constructor(
 
     // LocationListener implementation
     override fun onLocationChanged(location: Location) {
+        val age = (android.os.SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
+        if (!visible || age !in 0..30_000L || !location.hasAccuracy()) return
+        _isLocationEnabled.value = true
+        expiry?.cancel()
+        expiry = viewModelScope.launch {
+            var seconds = age / 1000
+            while (seconds < 30) {
+                fixDescription.value = "${location.provider} receiver | ${seconds}s old | +/- ${location.accuracy.toInt()} m"
+                kotlinx.coroutines.delay(1_000); seconds++
+            }
+            forgetFix()
+        }
         val newLoc = Pair(location.latitude, location.longitude)
         _userLocation.value = newLoc
 
@@ -201,7 +218,7 @@ class ThreatMapViewModel @Inject constructor(
     private fun triggerWifiRescanIfMoved(currentLocation: Pair<Double, Double>) {
         val lastLoc = lastWifiScanLocation
         if (lastLoc == null) {
-            // First location fix — record and scan
+            // First location fix - record and scan
             lastWifiScanLocation = currentLocation
             wifiMonitor.forceRescan()
             return
@@ -240,28 +257,7 @@ class ThreatMapViewModel @Inject constructor(
         // Handle provider status changes if needed
     }
 
-    override fun onProviderEnabled(provider: String) {
-        if (!_isLocationEnabled.value) {
-            startLocationUpdates()
-        }
-    }
-
-    override fun onProviderDisabled(provider: String) {
-        // Check if any provider is still available
-        val hasEnabledProvider = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
-                locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
-        
-        if (!hasEnabledProvider) {
-            _isLocationEnabled.value = false
-        }
-    }
-
-    override fun onCleared() {
-        super.onCleared()
-        try {
-            locationManager.removeUpdates(this)
-        } catch (e: SecurityException) {
-            // Ignore - already handled
-        }
-    }
+    override fun onProviderEnabled(provider: String) = Unit
+    override fun onProviderDisabled(provider: String) = Unit
+    override fun onCleared() { pauseMap(); super.onCleared() }
 }

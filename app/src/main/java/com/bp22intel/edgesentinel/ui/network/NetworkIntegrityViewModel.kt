@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -9,6 +9,10 @@
  */
 
 package com.bp22intel.edgesentinel.ui.network
+
+import com.bp22intel.edgesentinel.detection.network.actionableTls
+import com.bp22intel.edgesentinel.detection.network.NetworkProbePolicy
+import com.bp22intel.edgesentinel.detection.network.ProbeStatus
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -77,25 +81,59 @@ class NetworkIntegrityViewModel @Inject constructor(
         _checkHistory.value = loadHistory()
     }
 
+    private fun evaluate(vpnResult: VpnStatusResult, dnsResult: DnsIntegrityResult, tlsResult: TlsIntegrityResult,
+        portalResult: CaptivePortalResult, timestamp: Long): NetworkIntegritySnapshot {
+        // Build threat list
+        val threats = buildList {
+            if (vpnResult.vpnDropDetected) add(NetworkThreatType.VPN_DROP)
+            if (dnsResult.hijackedDomains.isNotEmpty()) add(NetworkThreatType.DNS_HIJACK)
+            if (dnsResult.nxdomainHijacked) add(NetworkThreatType.DNS_NXDOMAIN_HIJACK)
+            if (actionableTls(context, tlsResult).isNotEmpty()) add(NetworkThreatType.TLS_MITM)
+            if (portalResult.jsInjectionDetected) add(NetworkThreatType.CAPTIVE_PORTAL_INJECT)
+        }
+
+        // Compute trust score (start at 100, deduct per threat type)
+        var score = 100
+        if (vpnResult.vpnDropDetected) score -= 20
+        if (vpnResult.bypassLeakDetected) score -= 15
+        if (dnsResult.hijackedDomains.isNotEmpty()) score -= 25
+        if (dnsResult.nxdomainHijacked) score -= 10
+        val untrustedMitm = actionableTls(context, tlsResult)
+        if (untrustedMitm.isNotEmpty()) score -= 30
+        if (portalResult.captivePortalDetected) score -= 10
+        if (portalResult.jsInjectionDetected) score -= 15
+
+        return NetworkIntegritySnapshot(
+            timestamp = timestamp,
+            vpnStatus = vpnResult,
+            dnsIntegrity = dnsResult,
+            tlsIntegrity = tlsResult,
+            captivePortal = portalResult,
+            trustScore = score.coerceIn(0, 100),
+            threats = threats
+        )
+
+    }
+
+    private fun reevaluate() {
+        val old = _snapshot.value ?: return
+        _snapshot.value = evaluate(old.vpnStatus ?: return, old.dnsIntegrity ?: return,
+            old.tlsIntegrity ?: return, old.captivePortal ?: return, old.timestamp)
+    }
+
     fun trustMitmService(endpoint: String) {
         val updated = _trustedMitmServices.value + endpoint
         _trustedMitmServices.value = updated
         prefs.edit().putStringSet(KEY_TRUSTED, updated).apply()
-        // Dismiss TLS_MITM from fusion engine if all MITM endpoints are now trusted
-        val snapshot = _snapshot.value?.tlsIntegrity
-        if (snapshot != null) {
-            val untrusted = snapshot.mitmEndpoints.filter { it !in updated }
-            if (untrusted.isEmpty()) {
-                sensorFusionEngine.dismissDetection("TLS_MITM")
-                sensorFusionEngine.recalculateClean()
-            }
-        }
+        reevaluate()
+        sensorFusionEngine.dismissTarget("tls:$endpoint")
     }
 
     fun untrustMitmService(endpoint: String) {
         val updated = _trustedMitmServices.value - endpoint
         _trustedMitmServices.value = updated
         prefs.edit().putStringSet(KEY_TRUSTED, updated).apply()
+        reevaluate()
     }
 
     /**
@@ -107,44 +145,21 @@ class NetworkIntegrityViewModel @Inject constructor(
         viewModelScope.launch {
             _isChecking.value = true
             try {
+                val route = NetworkProbePolicy.capture(context)
                 val vpnResult = vpnMonitor.refreshVpnState()
-                val dnsDeferred = async { dnsChecker.runFullCheck() }
-                val tlsDeferred = async { tlsChecker.runFullCheck() }
-                val portalDeferred = async { captivePortalDetector.runCheck() }
+                val dnsDeferred = async { dnsChecker.runFullCheck(route) }
+                val tlsDeferred = async { tlsChecker.runFullCheck(route) }
+                val portalDeferred = async { captivePortalDetector.runCheck(route) }
 
                 val dnsResult = dnsDeferred.await()
                 val tlsResult = tlsDeferred.await()
                 val portalResult = portalDeferred.await()
 
-                // Build threat list
-                val threats = buildList {
-                    if (vpnResult.vpnDropDetected) add(NetworkThreatType.VPN_DROP)
-                    if (dnsResult.hijackedDomains.isNotEmpty()) add(NetworkThreatType.DNS_HIJACK)
-                    if (dnsResult.nxdomainHijacked) add(NetworkThreatType.DNS_NXDOMAIN_HIJACK)
-                    if (tlsResult.mitmEndpoints.isNotEmpty()) add(NetworkThreatType.TLS_MITM)
-                    if (portalResult.jsInjectionDetected) add(NetworkThreatType.CAPTIVE_PORTAL_INJECT)
+                if (route != null && !route.valid()) {
+                    _snapshot.value = NetworkIntegritySnapshot(vpnStatus = vpnResult)
+                    return@launch
                 }
-
-                // Compute trust score (start at 100, deduct per threat type)
-                var score = 100
-                if (vpnResult.vpnDropDetected) score -= 20
-                if (vpnResult.bypassLeakDetected) score -= 15
-                if (dnsResult.hijackedDomains.isNotEmpty()) score -= 25
-                if (dnsResult.nxdomainHijacked) score -= 10
-                val untrustedMitm = tlsResult.mitmEndpoints.filter { it !in _trustedMitmServices.value }
-                if (untrustedMitm.isNotEmpty()) score -= 30
-                if (portalResult.captivePortalDetected) score -= 10
-                if (portalResult.jsInjectionDetected) score -= 15
-
-                val snapshot = NetworkIntegritySnapshot(
-                    vpnStatus = vpnResult,
-                    dnsIntegrity = dnsResult,
-                    tlsIntegrity = tlsResult,
-                    captivePortal = portalResult,
-                    trustScore = score.coerceIn(0, 100),
-                    threats = threats
-                )
-
+                val snapshot = evaluate(vpnResult, dnsResult, tlsResult, portalResult, System.currentTimeMillis())
                 _snapshot.value = snapshot
                 val updated = (listOf(snapshot) + _checkHistory.value).take(MAX_HISTORY_ENTRIES)
                 _checkHistory.value = updated
@@ -174,6 +189,7 @@ class NetworkIntegrityViewModel @Inject constructor(
                     // DNS integrity
                     snap.dnsIntegrity?.let { dns ->
                         put("dns", JSONObject().apply {
+                            put("status", dns.status.name)
                             put("overallClean", dns.overallClean)
                             put("hijackedDomains", JSONArray(dns.hijackedDomains))
                             put("nxdomainHijacked", dns.nxdomainHijacked)
@@ -182,6 +198,7 @@ class NetworkIntegrityViewModel @Inject constructor(
                     // TLS integrity
                     snap.tlsIntegrity?.let { tls ->
                         put("tls", JSONObject().apply {
+                            put("status", tls.status.name)
                             put("overallClean", tls.overallClean)
                             put("mitmEndpoints", JSONArray(tls.mitmEndpoints))
                         })
@@ -189,6 +206,7 @@ class NetworkIntegrityViewModel @Inject constructor(
                     // Captive portal
                     snap.captivePortal?.let { portal ->
                         put("portal", JSONObject().apply {
+                            put("status", portal.status.name)
                             put("captivePortalDetected", portal.captivePortalDetected)
                             put("jsInjectionDetected", portal.jsInjectionDetected)
                         })
@@ -198,7 +216,7 @@ class NetworkIntegrityViewModel @Inject constructor(
             }
             historyPrefs.edit().putString(KEY_HISTORY, jsonArray.toString()).apply()
         } catch (_: Exception) {
-            // Serialization failure — don't crash
+            // Serialization failure - don't crash
         }
     }
 
@@ -229,10 +247,11 @@ class NetworkIntegrityViewModel @Inject constructor(
                     )
                 }
                 val dnsIntegrity = obj.optJSONObject("dns")?.let { dns ->
+                    val status = ProbeStatus.entries.find { it.name == dns.optString("status") } ?: ProbeStatus.INCONCLUSIVE
                     DnsIntegrityResult(
                         timestamp = obj.optLong("timestamp", 0L),
                         domainResults = emptyList(),
-                        overallClean = dns.optBoolean("overallClean", true),
+                        overallClean = status == ProbeStatus.PASS, status = status,
                         hijackedDomains = buildList {
                             val arr = dns.optJSONArray("hijackedDomains")
                             if (arr != null) {
@@ -243,10 +262,11 @@ class NetworkIntegrityViewModel @Inject constructor(
                     )
                 }
                 val tlsIntegrity = obj.optJSONObject("tls")?.let { tls ->
+                    val status = ProbeStatus.entries.find { it.name == tls.optString("status") } ?: ProbeStatus.INCONCLUSIVE
                     TlsIntegrityResult(
                         timestamp = obj.optLong("timestamp", 0L),
                         endpointResults = emptyList(),
-                        overallClean = tls.optBoolean("overallClean", true),
+                        overallClean = status == ProbeStatus.PASS, status = status,
                         mitmEndpoints = buildList {
                             val arr = tls.optJSONArray("mitmEndpoints")
                             if (arr != null) {
@@ -256,8 +276,10 @@ class NetworkIntegrityViewModel @Inject constructor(
                     )
                 }
                 val captivePortal = obj.optJSONObject("portal")?.let { portal ->
+                    val status = ProbeStatus.entries.find { it.name == portal.optString("status") } ?: ProbeStatus.INCONCLUSIVE
                     CaptivePortalResult(
                         timestamp = obj.optLong("timestamp", 0L),
+                        status = status,
                         captivePortalDetected = portal.optBoolean("captivePortalDetected", false),
                         jsInjectionDetected = portal.optBoolean("jsInjectionDetected", false)
                     )

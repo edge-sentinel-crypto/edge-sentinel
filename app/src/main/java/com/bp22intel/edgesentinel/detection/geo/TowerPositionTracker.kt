@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -10,8 +10,17 @@
 
 package com.bp22intel.edgesentinel.detection.geo
 
+import com.bp22intel.edgesentinel.sensor.usableRadio
+import com.bp22intel.edgesentinel.data.WipeInProgress
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
 import android.content.Context
 import android.telephony.CellInfoLte
+import com.bp22intel.edgesentinel.data.sensor.timingIdentity
+import com.bp22intel.edgesentinel.domain.model.TowerIdentity
 import android.telephony.TelephonyManager
 import com.bp22intel.edgesentinel.data.local.dao.EstimatedTowerPositionDao
 import com.bp22intel.edgesentinel.data.local.dao.KnownTowerDao
@@ -42,12 +51,8 @@ import kotlin.math.*
  * More readings from diverse positions → better trilateration → tighter
  * accuracy circle.
  *
- * Accuracy progression:
- * - 1 reading:  RSSI-only, ~500m
- * - 3 readings: basic triangulation, ~300m
- * - 5 readings: trilateration possible, ~200m
- * - 10 readings: decent convergence, ~100m
- * - 20+ readings: full NLS + fusion, ~50-100m
+ * A single receiver fix is never a transmitter fix. Publication requires
+ * a matching public reference or a converged, non-degenerate solution.
  *
  * All processing is LOCAL. No data leaves the device.
  */
@@ -60,138 +65,126 @@ class TowerPositionTracker @Inject constructor(
 ) {
     companion object {
         private const val MIN_MOVEMENT_M = 30.0
-        private const val MAX_READINGS_PER_TOWER = 200
+        internal const val MAX_TOWERS = 256
+        private const val MAX_READINGS_PER_TOWER = 100
         private const val PERSIST_BATCH_SIZE = 20
         private const val READING_MAX_AGE_MS = 60 * 60 * 1000L // 1 hour (longer than ThreatGeolocation)
         private const val DB_PRUNE_AGE_MS = 30L * 24 * 60 * 60 * 1000L // 30 days
         private const val TA_STEP_METERS = 78.12
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-
-    /** Per-tower reading history: towerId → list of readings. */
-    private val towerReadings = mutableMapOf<String, MutableList<TowerReading>>()
-
-    /** Known tower cache to avoid repeated DB hits. */
-    private val knownTowerCache = mutableMapOf<String, KnownTowerEntity?>()
-    private val knownTowerCacheTtl = 5 * 60 * 1000L
-    private val knownTowerCacheTimestamps = mutableMapOf<String, Long>()
-
-    /** In-memory estimated positions — emits on every update. */
+    private val writer = Mutex()
+    private val towerReadings = LinkedHashMap<String, MutableList<TowerReading>>(128, 0.75f, true)
+    private val knownTowerCache = LinkedHashMap<String, Pair<Long, KnownTowerEntity?>>(128, 0.75f, true)
+    private val positions = LinkedHashMap<String, EstimatedTowerPositionEntity>(128, 0.75f, true)
     private val _estimatedPositions = MutableStateFlow<Map<String, EstimatedTowerPositionEntity>>(emptyMap())
-    val estimatedPositions: StateFlow<Map<String, EstimatedTowerPositionEntity>> = _estimatedPositions.asStateFlow()
-
-    /** Dirty flags for batched persistence. */
-    private val dirtyTowers = mutableSetOf<String>()
+    val estimatedPositions = _estimatedPositions.asStateFlow()
+    private val dirtyTowers = linkedMapOf<String, EstimatedTowerPositionEntity>()
     private var lastPersistTime = 0L
+    private val heat = MutableStateFlow<Map<Long, List<HeatMapPoint>>>(emptyMap())
+    val heatMapPoints = heat.asStateFlow()
 
-    init {
-        // Load persisted positions on startup
-        scope.launch {
-            val existing = estimatedPositionDao.getAll()
-            val map = existing.associateBy { it.towerId }
-            _estimatedPositions.value = map
-        }
+    @Synchronized internal fun recordHeat(point: HeatMapPoint) {
+        if (point.rssi !in -160..-1 || point.lat !in -90.0..90.0 || point.lng !in -180.0..180.0) return
+        val now = System.currentTimeMillis()
+        if (now - point.timestamp !in 0..1_800_000L) return
+        val updated = heat.value.toMutableMap()
+        val prior = updated.remove(point.cellId).orEmpty().filter { now - it.timestamp <= 1_800_000 }
+        updated[point.cellId] = (prior + point).distinct().takeLast(100)
+        if (updated.size > MAX_TOWERS) updated.remove(updated.keys.first())
+        heat.value = updated
     }
 
-    // ── Public API ───────────────────────────────────────────────────────
-
-    /**
-     * Process a batch of observed cell towers from a scan cycle.
-     * Called from MonitoringService after each cell scan.
-     *
-     * @param cells     All currently visible cell towers
-     * @param userLat   User's current GPS latitude
-     * @param userLng   User's current GPS longitude
-     */
     suspend fun processScanResults(
         cells: List<CellTower>,
         userLat: Double,
-        userLng: Double
-    ) {
-        if (userLat == 0.0 && userLng == 0.0) return
-        if (cells.isEmpty()) return
-
-        // Collect raw LTE timing advance data
-        val taData = collectTimingAdvanceData()
-
-        for (cell in cells) {
-            if (cell.mcc == 0 || cell.cid == 0) continue
-
-            val towerId = "${cell.mcc}_${cell.mnc}_${cell.lacTac}_${cell.cid}"
-            val taReading = taData.find { it.cid == cell.cid }
-
-            // Add reading for this tower
-            addReading(
-                towerId = towerId,
-                mcc = cell.mcc,
-                mnc = cell.mnc,
-                lac = cell.lacTac,
-                cid = cell.cid,
-                userLat = userLat,
-                userLng = userLng,
-                rssi = cell.signalStrength,
-                timingAdvance = taReading?.timingAdvance,
-                taDistanceM = taReading?.distanceM
-            )
-
-            // Re-estimate position for this tower
-            reEstimateTowerPosition(towerId, cell.mcc, cell.mnc, cell.lacTac, cell.cid)
+        userLng: Double,
+        receiverAccuracyM: Double = 100.0,
+        fixAtMs: Long = System.currentTimeMillis()
+    ) = WipeInProgress.access {
+        withContext(Dispatchers.IO) {
+            writer.withLock {
+                if (userLat !in -90.0..90.0 || userLng !in -180.0..180.0 || receiverAccuracyM !in 0.0..100.0) return@withLock
+                val now = System.currentTimeMillis()
+                val taData = collectTimingAdvanceData()
+                towerReadings.values.forEach { rows -> rows.removeAll { now - it.timestamp > READING_MAX_AGE_MS } }
+                towerReadings.entries.removeAll { it.value.isEmpty() }
+                for (cell in cells.distinctBy { it.identity }) {
+                    if (!cell.usableRadio() || now - cell.lastSeen !in 0..60_000 || abs(cell.lastSeen - fixAtMs) > 30_000) continue
+                    val towerId = cell.identity.key
+                    if (dirtyTowers.size >= MAX_TOWERS && towerId !in dirtyTowers) persist()
+                    val rows = towerReadings.getOrPut(towerId) { mutableListOf() }
+                    if (towerReadings.size > MAX_TOWERS) towerReadings.remove(towerReadings.keys.first())
+                    if (rows.lastOrNull()?.let { it.timestamp >= cell.lastSeen } == true) continue
+                    val ta = taData.find { it.identity == cell.identity && abs(it.timestamp - cell.lastSeen) <= 5000 }
+                    val range = ta?.distanceM ?: PropagationModels.okumuraHataDistance(cell.signalStrength)
+                    rows.add(TowerReading(userLat, userLng, cell.signalStrength, cell.lastSeen, range,
+                        ta?.timingAdvance, ta?.distanceM, receiverAccuracyM))
+                    if (rows.size > MAX_READINGS_PER_TOWER) rows.removeAt(0)
+                    recordHeat(HeatMapPoint(userLat, userLng, cell.signalStrength, cell.cid, cell.lastSeen))
+                    reEstimateTowerPosition(towerId, cell.mcc, cell.mnc, cell.lacTac, cell.cid, cell.radio)
+                }
+                _estimatedPositions.value = positions.toMap()
+                if (now - lastPersistTime >= 5000 || dirtyTowers.size >= PERSIST_BATCH_SIZE) persist()
+            }
         }
-
-        // Persist dirty positions periodically
-        maybePersist()
     }
 
-    /**
-     * Get a Flow for a specific tower's estimated position.
-     * UI layers collect this for live updates.
-     */
+    // Historical bilateration, centroid and hash-bearing estimates are not valid target fixes.
+    private fun supported(p: EstimatedTowerPositionEntity) = p.estimatedLat in -90.0..90.0 &&
+        p.estimatedLon in -180.0..180.0 && p.accuracyMeters.isFinite() && p.accuracyMeters > 0 &&
+        (p.techniques == "KNOWN_TOWER_DB" || p.techniques.contains("GEOMETRY_V2"))
+
     fun observeTowerPosition(towerId: String): Flow<EstimatedTowerPositionEntity?> {
-        return estimatedPositionDao.observeByTowerId(towerId)
+        return WipeInProgress.guard(estimatedPositionDao.observeByTowerId(towerId)).map { it?.takeIf(::supported) }
     }
 
     /**
      * Get a Flow for a specific tower by cell identity.
      */
-    fun observeTowerPosition(mcc: Int, mnc: Int, lac: Int, cid: Int): Flow<EstimatedTowerPositionEntity?> {
-        return estimatedPositionDao.observeByCell(mcc, mnc, lac, cid)
+    fun observeTowerPosition(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String): Flow<EstimatedTowerPositionEntity?> {
+        return WipeInProgress.guard(estimatedPositionDao.observeByCell(mcc, mnc, lac, cid, radio)).map { it?.takeIf(::supported) }
     }
 
     /**
      * Observe all estimated tower positions. Used by ThreatMapViewModel.
      */
     fun observeAllPositions(): Flow<List<EstimatedTowerPositionEntity>> {
-        return estimatedPositionDao.observeAll()
+        return WipeInProgress.guard(estimatedPositionDao.observeAll()).map { it.filter(::supported) }
     }
 
     /**
      * Look up a tower's estimated position (one-shot).
      */
-    suspend fun getEstimatedPosition(mcc: Int, mnc: Int, lac: Int, cid: Int): EstimatedTowerPositionEntity? {
-        return estimatedPositionDao.findByCell(mcc, mnc, lac, cid)
-    }
-
-    /**
-     * Prune stale data — call periodically (e.g., daily from a worker).
-     */
-    suspend fun pruneStaleData() {
-        val cutoff = System.currentTimeMillis() - DB_PRUNE_AGE_MS
-        estimatedPositionDao.deleteOlderThan(cutoff)
-
-        // Prune in-memory readings
-        val readingCutoff = System.currentTimeMillis() - READING_MAX_AGE_MS
-        synchronized(towerReadings) {
-            val iter = towerReadings.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next()
-                entry.value.removeAll { it.timestamp < readingCutoff }
-                if (entry.value.isEmpty()) iter.remove()
-            }
+    suspend fun getEstimatedPosition(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String): EstimatedTowerPositionEntity? {
+        return WipeInProgress.access {
+            _estimatedPositions.value[TowerIdentity(radio, mcc, mnc, lac, cid).key]
+                ?: estimatedPositionDao.findByCell(mcc, mnc, lac, cid, radio)?.takeIf(::supported)
         }
     }
 
-    // ── Internal ─────────────────────────────────────────────────────────
+    /**
+     * Prune stale data - call periodically (e.g., daily from a worker).
+     */
+    // WipeCacheRegistry invokes reset after the admission gate has drained all writers.
+    @Synchronized fun reset() {
+        towerReadings.clear()
+        dirtyTowers.clear()
+        lastPersistTime = 0L
+        positions.clear()
+        knownTowerCache.clear()
+        _estimatedPositions.value = emptyMap()
+        heat.value = emptyMap()
+    }
+
+    suspend fun pruneStaleData() = WipeInProgress.access {
+        writer.withLock {
+            val cutoff = System.currentTimeMillis() - DB_PRUNE_AGE_MS
+            estimatedPositionDao.deleteOlderThan(cutoff)
+            positions.entries.removeAll { it.value.lastUpdated < cutoff }
+            _estimatedPositions.value = positions.toMap()
+        }
+    }
 
     private data class TowerReading(
         val userLat: Double,
@@ -200,69 +193,24 @@ class TowerPositionTracker @Inject constructor(
         val timestamp: Long,
         val estimatedDistanceM: Double,
         val timingAdvance: Int? = null,
-        val taDistanceM: Double? = null
+        val taDistanceM: Double? = null,
+        val receiverAccuracyM: Double
     )
 
     private data class TimingAdvanceInfo(
-        val cid: Int,
+        val identity: TowerIdentity,
         val timingAdvance: Int,
-        val distanceM: Double
+        val distanceM: Double,
+        val timestamp: Long
     )
-
-    private fun addReading(
-        towerId: String,
-        mcc: Int,
-        mnc: Int,
-        lac: Int,
-        cid: Int,
-        userLat: Double,
-        userLng: Double,
-        rssi: Int,
-        timingAdvance: Int?,
-        taDistanceM: Double?
-    ) {
-        val readings = synchronized(towerReadings) {
-            towerReadings.getOrPut(towerId) { mutableListOf() }
-        }
-
-        // Skip if user hasn't moved enough from last reading (avoid duplicate stationary readings)
-        if (readings.isNotEmpty()) {
-            val last = readings.last()
-            val moved = haversineM(last.userLat, last.userLng, userLat, userLng)
-            if (moved < MIN_MOVEMENT_M && System.currentTimeMillis() - last.timestamp < 30_000L) {
-                return // Too close and too recent — skip
-            }
-        }
-
-        // Estimate distance from RSSI using propagation model
-        val rssiDistanceM = PropagationModels.okumuraHataDistance(rssi)
-        val bestDistanceM = taDistanceM ?: rssiDistanceM
-
-        val reading = TowerReading(
-            userLat = userLat,
-            userLng = userLng,
-            rssi = rssi,
-            timestamp = System.currentTimeMillis(),
-            estimatedDistanceM = bestDistanceM,
-            timingAdvance = timingAdvance,
-            taDistanceM = taDistanceM
-        )
-
-        synchronized(towerReadings) {
-            readings.add(reading)
-            // Cap readings per tower
-            while (readings.size > MAX_READINGS_PER_TOWER) {
-                readings.removeAt(0)
-            }
-        }
-    }
 
     private suspend fun reEstimateTowerPosition(
         towerId: String,
         mcc: Int,
         mnc: Int,
         lac: Int,
-        cid: Int
+        cid: Long,
+        radio: String
     ) {
         val readings = synchronized(towerReadings) {
             towerReadings[towerId]?.toList() ?: return
@@ -270,80 +218,19 @@ class TowerPositionTracker @Inject constructor(
         if (readings.isEmpty()) return
 
         val techniques = mutableSetOf<String>()
-        var estLat: Double
-        var estLng: Double
-        var accuracyM: Double
-
-        // ── 1. Check known tower DB first ────────────────────────────
-        val knownTower = lookupKnownTower(mcc, mnc, lac, cid)
-        if (knownTower != null) {
-            // Known tower position — use it as high-confidence anchor
-            estLat = knownTower.latitude
-            estLng = knownTower.longitude
-            accuracyM = 50.0
+        val knownTower = lookupKnownTower(mcc, mnc, lac, cid, radio)
+        val estimate = if (knownTower != null) {
             techniques.add("KNOWN_TOWER_DB")
-
-            // Still useful to refine with TA readings for towers with poor DB accuracy
-            val taReadings = readings.filter { it.taDistanceM != null }
-            if (taReadings.size >= 3) {
-                val nlsResult = runNlsTrilateration(taReadings)
-                if (nlsResult != null && nlsResult.accuracy < accuracyM) {
-                    // NLS refines better than DB — use NLS but anchor near DB position
-                    estLat = (estLat + nlsResult.lat) / 2.0
-                    estLng = (estLng + nlsResult.lng) / 2.0
-                    accuracyM = minOf(accuracyM, nlsResult.accuracy)
-                    techniques.add("TRILATERATION_NLS")
-                }
-            }
+            NlsResult(knownTower.latitude, knownTower.longitude, knownTower.range.coerceAtLeast(200).toDouble())
         } else {
-            // ── 2. No known tower — estimate from readings ───────────
-
-            // 2a. Try NLS trilateration if we have enough spatially diverse readings
-            val distinctReadings = pickSpatiallyDistinct(readings)
-
-            if (distinctReadings.size >= 3) {
-                val nlsResult = runNlsTrilateration(distinctReadings)
-                if (nlsResult != null) {
-                    estLat = nlsResult.lat
-                    estLng = nlsResult.lng
-                    accuracyM = nlsResult.accuracy
-                    techniques.add("TRILATERATION_NLS")
-
-                    // If we also have TA readings, fuse them
-                    val taReadings = distinctReadings.filter { it.taDistanceM != null }
-                    if (taReadings.isNotEmpty()) {
-                        techniques.add("TIMING_ADVANCE")
-                    }
-                } else {
-                    // NLS failed — fall back to weighted centroid
-                    val centroid = weightedCentroid(readings)
-                    estLat = centroid.first
-                    estLng = centroid.second
-                    accuracyM = estimateAccuracy(readings.size, hasTA = readings.any { it.taDistanceM != null })
-                    techniques.add("WEIGHTED_CENTROID")
-                }
-            } else if (distinctReadings.size == 2) {
-                // 2b. Two readings — intersection of circles
-                val centroid = weightedCentroid(readings)
-                estLat = centroid.first
-                estLng = centroid.second
-                accuracyM = estimateAccuracy(readings.size, hasTA = readings.any { it.taDistanceM != null })
-                techniques.add("BILATERATION")
-                if (readings.any { it.taDistanceM != null }) techniques.add("TIMING_ADVANCE")
-            } else {
-                // 2c. Single reading — RSSI/TA distance estimate only
-                val r = readings.last()
-                val bearing = (towerId.hashCode() and 0x7FFFFFFF) % 360
-                val dist = r.taDistanceM ?: r.estimatedDistanceM
-                val dest = destination(r.userLat, r.userLng, bearing.toDouble(), dist)
-                estLat = dest.first
-                estLng = dest.second
-                accuracyM = if (r.taDistanceM != null) 300.0 else 500.0
-                techniques.add(if (r.taDistanceM != null) "TIMING_ADVANCE" else "RSSI_PROPAGATION")
-            }
+            val distinct = pickSpatiallyDistinct(readings)
+            val solve = runNlsTrilateration(distinct) ?: return
+            techniques.add("TRILATERATION_NLS")
+            techniques.add("GEOMETRY_V2")
+            if (distinct.any { it.taDistanceM != null }) techniques.add("TIMING_ADVANCE")
+            solve
         }
-
-        // Compute confidence score: 0.0 → 1.0 based on reading count and technique quality
+        val (estLat, estLng, accuracyM) = estimate
         val confidenceScore = computeConfidence(readings.size, techniques, accuracyM)
 
         val entity = EstimatedTowerPositionEntity(
@@ -352,30 +239,23 @@ class TowerPositionTracker @Inject constructor(
             mnc = mnc,
             lac = lac,
             cid = cid,
+            radio = radio,
             estimatedLat = estLat,
             estimatedLon = estLng,
             accuracyMeters = accuracyM,
             readingCount = readings.size,
-            lastUpdated = System.currentTimeMillis(),
+            lastUpdated = readings.last().timestamp,
             techniques = techniques.joinToString(","),
             confidenceScore = confidenceScore
         )
 
         // Update in-memory state (triggers Flow emissions)
-        val updated = _estimatedPositions.value.toMutableMap()
-        updated[towerId] = entity
-        _estimatedPositions.value = updated
-
-        // Mark dirty for batch persistence
-        synchronized(dirtyTowers) {
-            dirtyTowers.add(towerId)
-        }
+        if (!supported(entity)) return
+        positions[towerId] = entity
+        if (positions.size > MAX_TOWERS) positions.remove(positions.keys.first())
+        dirtyTowers[towerId] = entity
     }
 
-    /**
-     * Nonlinear least-squares trilateration from multiple readings.
-     * Each reading provides (userLat, userLng, estimatedDistance).
-     */
     private fun runNlsTrilateration(readings: List<TowerReading>): NlsResult? {
         if (readings.size < 3) return null
 
@@ -398,50 +278,12 @@ class TowerPositionTracker @Inject constructor(
         }
         val accuracy = (gdop / sqrt(taContrib + rssiContrib)).coerceIn(3.0, 500.0)
 
-        return NlsResult(result.latitude, result.longitude, accuracy.coerceAtLeast(result.residualM))
+        return NlsResult(result.latitude, result.longitude, maxOf(accuracy, result.residualM, readings.maxOf { it.receiverAccuracyM }, if (rssiCount > 0) 150.0 else 40.0))
     }
 
     private data class NlsResult(val lat: Double, val lng: Double, val accuracy: Double)
 
-    /**
-     * Weighted centroid: each reading contributes its estimated tower position
-     * weighted by inverse distance uncertainty (TA readings get more weight).
-     */
-    private fun weightedCentroid(readings: List<TowerReading>): Pair<Double, Double> {
-        var sumLat = 0.0
-        var sumLng = 0.0
-        var sumW = 0.0
-
-        for (r in readings) {
-            val dist = r.taDistanceM ?: r.estimatedDistanceM
-            // Use bearing from user position to estimate tower location
-            // Spread readings around user positions using RSSI-based distance
-            val bearing = (r.hashCode() and 0x7FFFFFFF) % 360
-            val (tLat, tLng) = destination(r.userLat, r.userLng, bearing.toDouble(), dist)
-
-            // TA readings are more reliable
-            val weight = if (r.taDistanceM != null) 3.0 else 1.0
-            sumLat += tLat * weight
-            sumLng += tLng * weight
-            sumW += weight
-        }
-
-        return if (sumW > 0) Pair(sumLat / sumW, sumLng / sumW)
-        else Pair(readings.last().userLat, readings.last().userLng)
-    }
-
-    private fun estimateAccuracy(readingCount: Int, hasTA: Boolean): Double {
-        val baseAccuracy = when {
-            readingCount >= 20 -> 50.0
-            readingCount >= 10 -> 100.0
-            readingCount >= 5 -> 200.0
-            readingCount >= 3 -> 300.0
-            readingCount >= 2 -> 400.0
-            else -> 500.0
-        }
-        return if (hasTA) baseAccuracy * 0.6 else baseAccuracy
-    }
-
+    /** Heuristic confidence, not a calibrated probability. */
     private fun computeConfidence(readingCount: Int, techniques: Set<String>, accuracyM: Double): Float {
         var score = 0.0f
 
@@ -476,48 +318,22 @@ class TowerPositionTracker @Inject constructor(
         if (readings.isEmpty()) return emptyList()
         val result = mutableListOf(readings.first())
         for (r in readings) {
-            val last = result.last()
-            if (haversineM(last.userLat, last.userLng, r.userLat, r.userLng) >= MIN_MOVEMENT_M) {
+            if (result.all { haversineM(it.userLat, it.userLng, r.userLat, r.userLng) >= MIN_MOVEMENT_M }) {
                 result.add(r)
             }
         }
         return result
     }
 
-    private suspend fun maybePersist() {
-        val now = System.currentTimeMillis()
-        val towersToPersist: List<String>
-
-        synchronized(dirtyTowers) {
-            if (dirtyTowers.isEmpty()) return
-            if (now - lastPersistTime < 5_000L && dirtyTowers.size < PERSIST_BATCH_SIZE) return
-            towersToPersist = dirtyTowers.toList()
-            dirtyTowers.clear()
-            lastPersistTime = now
-        }
-
-        val currentPositions = _estimatedPositions.value
-        val entities = towersToPersist.mapNotNull { currentPositions[it] }
-        if (entities.isNotEmpty()) {
-            estimatedPositionDao.upsertAll(entities)
-        }
+    // The mutex serializes writers and flushes. Never acknowledge before a successful commit.
+    private suspend fun persist() {
+        if (dirtyTowers.isEmpty()) return
+        estimatedPositionDao.upsertAll(dirtyTowers.values.toList())
+        dirtyTowers.clear()
+        lastPersistTime = System.currentTimeMillis()
     }
 
-    /**
-     * Force-persist all dirty positions. Call on service stop.
-     */
-    suspend fun flushToDisk() {
-        val towersToPersist: List<String>
-        synchronized(dirtyTowers) {
-            towersToPersist = dirtyTowers.toList()
-            dirtyTowers.clear()
-        }
-        val currentPositions = _estimatedPositions.value
-        val entities = towersToPersist.mapNotNull { currentPositions[it] }
-        if (entities.isNotEmpty()) {
-            estimatedPositionDao.upsertAll(entities)
-        }
-    }
+    suspend fun flushToDisk() = WipeInProgress.access { writer.withLock { persist() } }
 
     @Suppress("MissingPermission")
     private fun collectTimingAdvanceData(): List<TimingAdvanceInfo> {
@@ -530,9 +346,11 @@ class TowerPositionTracker @Inject constructor(
                 val ta = signal.timingAdvance
                 if (ta <= 0 || ta == Int.MAX_VALUE) return@mapNotNull null
                 TimingAdvanceInfo(
-                    cid = identity.ci,
+                    identity = identity.timingIdentity() ?: return@mapNotNull null,
                     timingAdvance = ta,
-                    distanceM = ta * TA_STEP_METERS
+                    distanceM = ta * TA_STEP_METERS,
+                    timestamp = System.currentTimeMillis() -
+                        (android.os.SystemClock.elapsedRealtimeNanos() - cellInfo.timeStamp) / 1_000_000
                 )
             } ?: emptyList()
         } catch (_: Exception) {
@@ -540,16 +358,14 @@ class TowerPositionTracker @Inject constructor(
         }
     }
 
-    private suspend fun lookupKnownTower(mcc: Int, mnc: Int, lac: Int, cid: Int): KnownTowerEntity? {
-        val key = "$mcc:$mnc:$lac:$cid"
+    private suspend fun lookupKnownTower(mcc: Int, mnc: Int, lac: Int, cid: Long, radio: String): KnownTowerEntity? {
+        val key = "$radio:$mcc:$mnc:$lac:$cid"
         val now = System.currentTimeMillis()
-        val cachedTs = knownTowerCacheTimestamps[key]
-        if (cachedTs != null && now - cachedTs < knownTowerCacheTtl) {
-            return knownTowerCache[key]
-        }
-        val entity = knownTowerDao.findTower(mcc, mnc, lac, cid)
-        knownTowerCache[key] = entity
-        knownTowerCacheTimestamps[key] = now
+        val cached = knownTowerCache[key]
+        if (cached != null && now - cached.first in 0..300_000) return cached.second
+        val entity = knownTowerDao.findTower(mcc, mnc, lac, cid, radio)
+        knownTowerCache[key] = now to entity
+        if (knownTowerCache.size > MAX_TOWERS) knownTowerCache.remove(knownTowerCache.keys.first())
         return entity
     }
 
@@ -563,16 +379,5 @@ class TowerPositionTracker @Inject constructor(
             cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
             sin(dLng / 2).pow(2)
         return 2.0 * R * asin(sqrt(a))
-    }
-
-    private fun destination(lat: Double, lng: Double, bearingDeg: Double, distanceM: Double): Pair<Double, Double> {
-        val R = 6_371_000.0
-        val φ1 = Math.toRadians(lat)
-        val λ1 = Math.toRadians(lng)
-        val θ = Math.toRadians(bearingDeg)
-        val δ = distanceM / R
-        val φ2 = asin(sin(φ1) * cos(δ) + cos(φ1) * sin(δ) * cos(θ))
-        val λ2 = λ1 + atan2(sin(θ) * sin(δ) * cos(φ1), cos(δ) - sin(φ1) * sin(φ2))
-        return Pair(Math.toDegrees(φ2), Math.toDegrees(λ2))
     }
 }

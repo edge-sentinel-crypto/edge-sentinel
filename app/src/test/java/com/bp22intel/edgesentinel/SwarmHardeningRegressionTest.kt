@@ -230,7 +230,7 @@ class SwarmHardeningRegressionTest {
     fun sec05_csvExportNeutralizesFormulaInjectionPrefixes() {
         val exporter = AlertExporter(ContextWrapper(null))
         val header = exporter.generateCsv(emptyList()).trim()
-        assertEquals("alertId,timestamp,type,severity,confidence,summary,cellId,lac,mcc,mnc,signal", header)
+        assertEquals("alertId,timestamp,type,severity,confidence,summary,cellId,lac,mcc,mnc,signal,acknowledged", header)
 
         val escapeMethod = AlertExporter::class.java.getDeclaredMethod("csvEscape", String::class.java)
         escapeMethod.isAccessible = true
@@ -284,7 +284,7 @@ class SwarmHardeningRegressionTest {
 
     @Test
     fun db001_deleteStaleTowersRemovesOnlyOlderRowsForTargetMccs() = runBlocking {
-        val dao = RegressionFakeKnownTowerDao()
+        val dao = GenerationTowerFake()
         val context = RegressionFakeContext()
         val manager = TowerDatabaseManager(context, dao)
 
@@ -311,11 +311,10 @@ class SwarmHardeningRegressionTest {
         )
         assertEquals(1, imported)
 
-        val deleted = manager.deleteStaleTowers(listOf(234), 2000L)
-        assertEquals(1, deleted)
-        assertNull("Stale MCC 234 tower must be removed", dao.findTower(234, 15, 10, 100))
-        assertNotNull("Fresh MCC 234 tower must remain", dao.findTower(234, 15, 10, 101))
-        assertNotNull("Untargeted MCC 310 tower must remain", dao.findTower(310, 260, 20, 200))
+        assertEquals(listOf(234), dao.deleteStaleTowersCalledWith)
+        assertNull("Stale MCC 234 tower must be removed", dao.findTower(234, 15, 10, 100, "LTE"))
+        assertNotNull("Fresh MCC 234 tower must remain", dao.findTower(234, 15, 10, 101, "LTE"))
+        assertNotNull("Untargeted MCC 310 tower must remain", dao.findTower(310, 260, 20, 200, "LTE"))
     }
 
     // =========================================================================
@@ -351,7 +350,7 @@ class SwarmHardeningRegressionTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         try {
-            val dao = RegressionFakeKnownTowerDao()
+            val dao = GenerationTowerFake()
             val context = RegressionFakeContext()
             context.getSharedPreferences("edge_sentinel", Context.MODE_PRIVATE)
                 .edit().putString("opencellid_token", "test-token").commit()
@@ -395,6 +394,7 @@ class SwarmHardeningRegressionTest {
             )
 
             val result = vm.downloadAndImportCountry(entry)
+            testScheduler.advanceUntilIdle()
             assertTrue("Partial multi-MCC install must return failure", result.isFailure)
             assertTrue(
                 "Failure message should report partial install",
@@ -412,7 +412,7 @@ class SwarmHardeningRegressionTest {
 
     @Test
     fun db003_importFromCsvPropagatesBatchInsertExceptionImmediately() = runBlocking {
-        val failingDao = RegressionFakeKnownTowerDao(throwOnInsert = IllegalStateException("SQLITE_FULL"))
+        val failingDao = GenerationTowerFake(throwOnInsert = IllegalStateException("SQLITE_FULL"))
         val manager = TowerDatabaseManager(RegressionFakeContext(), failingDao)
 
         val csv = buildString {
@@ -437,14 +437,14 @@ class SwarmHardeningRegressionTest {
 
     @Test
     fun db008_slimCsvWithIntegerLongitudeParsesCoordinatesCorrectly() = runBlocking {
-        val dao = RegressionFakeKnownTowerDao()
+        val dao = GenerationTowerFake()
         val manager = TowerDatabaseManager(RegressionFakeContext(), dao)
 
         val headerlessSlimCsv = "LTE,310,260,1001,5001,-74,40.748,1000,25\n"
         val count = manager.importFromCsv(ByteArrayInputStream(headerlessSlimCsv.toByteArray()))
 
         assertEquals(1, count)
-        val tower = dao.findTower(310, 260, 1001, 5001)
+        val tower = dao.findTower(310, 260, 1001, 5001, "LTE")
         assertNotNull(tower)
         assertEquals(-74.0, tower!!.longitude, 0.0001)
         assertEquals(40.748, tower.latitude, 0.0001)
@@ -508,57 +508,7 @@ class SwarmHardeningRegressionTest {
     // Minimal self-contained fakes
     // =========================================================================
 
-    private class RegressionFakeKnownTowerDao(
-        private val throwOnInsert: RuntimeException? = null
-    ) : KnownTowerDao {
-        private val towers = ConcurrentHashMap<String, KnownTowerEntity>()
-        var insertCalls: Int = 0
-            private set
 
-        private fun key(mcc: Int, mnc: Int, lac: Int, cid: Int) = "$mcc:$mnc:$lac:$cid"
-
-        override suspend fun findTower(mcc: Int, mnc: Int, lac: Int, cid: Int): KnownTowerEntity? =
-            towers[key(mcc, mnc, lac, cid)]
-
-        override fun observeTower(mcc: Int, mnc: Int, lac: Int, cid: Int): Flow<KnownTowerEntity?> =
-            flowOf(towers[key(mcc, mnc, lac, cid)])
-
-        override suspend fun insertTowers(towers: List<KnownTowerEntity>) {
-            insertCalls++
-            throwOnInsert?.let { throw it }
-            for (t in towers) {
-                this.towers[key(t.mcc, t.mnc, t.lac, t.cid)] = t
-            }
-        }
-
-        override suspend fun getTowerCount(): Int = towers.size
-        override suspend fun getTowerCountByCountry(mcc: Int): Int = towers.values.count { it.mcc == mcc }
-        override suspend fun getTowerCountByCountries(mccs: List<Int>): Int = towers.values.count { it.mcc in mccs }
-        override suspend fun deleteTowersByCountry(mcc: Int) {
-            towers.entries.removeIf { it.value.mcc == mcc }
-        }
-        override suspend fun deleteTowersByCountries(mccs: List<Int>) {
-            towers.entries.removeIf { it.value.mcc in mccs }
-        }
-        override suspend fun deleteStaleTowers(mccs: List<Int>, importTimestamp: Long): Int {
-            var removed = 0
-            val it = towers.entries.iterator()
-            while (it.hasNext()) {
-                val e = it.next()
-                if (e.value.mcc in mccs && e.value.updated < importTimestamp) {
-                    it.remove()
-                    removed++
-                }
-            }
-            return removed
-        }
-        override suspend fun getInstalledCountries(): List<Int> = towers.values.map { it.mcc }.distinct().sorted()
-        override suspend fun getTowerCountsByCountry(): List<CountryTowerCount> =
-            towers.values.groupBy { it.mcc }.map { (mcc, list) -> CountryTowerCount(mcc, list.size) }.sortedBy { it.mcc }
-        override suspend fun findTowersInArea(
-            minLat: Double, maxLat: Double, minLng: Double, maxLng: Double, limit: Int
-        ): List<KnownTowerEntity> = emptyList()
-    }
 
     private class RegressionFakeContext : ContextWrapper(null) {
         private val prefsMap = ConcurrentHashMap<String, InMemoryPrefs>()

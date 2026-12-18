@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ScanDao {
+    @Query("DELETE FROM scans WHERE id IN (SELECT id FROM scans WHERE timestamp < :cutoff LIMIT 1000)")
+    suspend fun pruneBatch(cutoff: Long): Int
+
 
     @Insert
     suspend fun insert(scan: ScanEntity): Long

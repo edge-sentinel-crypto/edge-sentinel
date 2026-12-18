@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -35,11 +35,12 @@ class DiagMessageParser @Inject constructor() {
 
     companion object {
         private const val TAG = "DiagMsgParser"
+        private const val LOG_HEADER_BYTES = 14
 
         /** HDLC escape XOR mask */
         const val ESC_MASK: Byte = 0x20
 
-        /** HDLC escape character — next byte is XORed with ESC_MASK */
+        /** HDLC escape character - next byte is XORed with ESC_MASK */
         const val ESC_CHAR: Byte = 0x7D
 
         /** HDLC frame delimiter */
@@ -64,19 +65,19 @@ class DiagMessageParser @Inject constructor() {
 
         /* --- GSM Cipher Algorithm identifiers (from Cipher Mode Command) --- */
 
-        /** A5/0 — No encryption (major red flag) */
+        /** A5/0 - No encryption (major red flag) */
         const val CIPHER_A5_0: Int = 0
 
-        /** A5/1 — Weak stream cipher, broken since 2009 */
+        /** A5/1 - Weak stream cipher, broken since 2009 */
         const val CIPHER_A5_1: Int = 1
 
-        /** A5/2 — Export cipher, trivially broken */
+        /** A5/2 - Export cipher, trivially broken */
         const val CIPHER_A5_2: Int = 2
 
-        /** A5/3 — KASUMI-based, considered secure for GSM */
+        /** A5/3 - KASUMI-based, considered secure for GSM */
         const val CIPHER_A5_3: Int = 3
 
-        /** A5/4 — Same as A5/3 with 128-bit key */
+        /** A5/4 - Same as A5/3 with 128-bit key */
         const val CIPHER_A5_4: Int = 4
     }
 
@@ -120,7 +121,7 @@ class DiagMessageParser @Inject constructor() {
      * Each [data] section contains HDLC-framed DIAG messages which are
      * de-escaped and CRC-validated.
      *
-     * @param rawData raw bytes from DiagBridge.read()
+     * @param rawData raw bytes from DiagBridge.readBatch()
      * @return list of validated, de-framed message payloads
      */
     fun parseRawDeviceData(rawData: ByteArray): List<ByteArray> {
@@ -271,7 +272,9 @@ class DiagMessageParser @Inject constructor() {
      * @return parsed DiagMessage, or null if not a log message
      */
     fun parseLogMessage(data: ByteArray): DiagMessage? {
-        if (data.size < 12) return null
+        // A complete header and at least one payload byte must fit in this frame.
+        // Reject only this log; the caller continues at the next HDLC delimiter.
+        if (data.size <= LOG_HEADER_BYTES) return null
 
         val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
         val cmdCode = buf.get().toInt() and 0xFF
@@ -280,13 +283,13 @@ class DiagMessageParser @Inject constructor() {
         if (cmdCode != 0x10) return null
 
         buf.get() // skip 'more' byte
-        buf.short // skip length field
+        val declaredLength = buf.short.toInt() and 0xFFFF
+        // Length covers the log record, excluding the command and more bytes.
+        if (declaredLength != data.size - 2) return null
         val logCode = buf.short.toInt() and 0xFFFF
 
         // Skip 8-byte timestamp
-        buf.position(buf.position() + 8)
-
-        if (!buf.hasRemaining()) return null
+        buf.position(LOG_HEADER_BYTES)
 
         val payload = ByteArray(buf.remaining())
         buf.get(payload)
@@ -336,7 +339,7 @@ class DiagMessageParser @Inject constructor() {
      * Checks if a DIAG message indicates a protocol anomaly.
      *
      * Looks for patterns that IMSI catchers commonly produce:
-     *   - Identity Request (type 0x18) — requesting IMSI on a new connection
+     *   - Identity Request (type 0x18) - requesting IMSI on a new connection
      *   - Location Update Reject with unusual cause codes
      *   - Authentication Reject (type 0x11)
      *
@@ -352,7 +355,7 @@ class DiagMessageParser @Inject constructor() {
             0x18 -> "Identity Request (possible IMSI harvesting)"
             0x11 -> "Authentication Reject (possible rogue network)"
             0x04 -> {
-                // Location Update Reject — check cause code
+                // Location Update Reject - check cause code
                 if (data.size >= 2) {
                     val cause = data[1].toInt() and 0xFF
                     when (cause) {

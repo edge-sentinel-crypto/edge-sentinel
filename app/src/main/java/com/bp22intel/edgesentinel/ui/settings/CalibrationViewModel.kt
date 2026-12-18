@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -39,12 +39,15 @@ class CalibrationViewModel @Inject constructor(
     fun startCalibration() {
         _calibrationResults.value = null
         _showInstructions.value = false
-        calibrationService.startCalibration()
+        viewModelScope.launch { calibrationService.startCalibration(viewModelScope) }
     }
     
     fun stopCalibration() {
-        val results = calibrationService.stopCalibration()
-        _calibrationResults.value = results
+        viewModelScope.launch {
+            val results = calibrationService.stopCalibration()
+            _calibrationResults.value = results
+            if (results == null) _exportMessage.emit("Insufficient synchronized measurements for a path-loss fit")
+        }
     }
     
     fun dismissInstructions() {
@@ -58,10 +61,8 @@ class CalibrationViewModel @Inject constructor(
     fun exportCalibrationData() {
         viewModelScope.launch {
             try {
-                val jsonData = calibrationService.exportCalibrationData()
-                // In a real implementation, this would save to Downloads folder
-                // For now, just show a message
-                _exportMessage.emit("Calibration data exported successfully")
+                val path = calibrationService.exportCalibrationData()
+                _exportMessage.emit("Calibration summary saved: $path")
             } catch (e: Exception) {
                 _exportMessage.emit("Failed to export calibration data: ${e.message}")
             }
@@ -69,15 +70,9 @@ class CalibrationViewModel @Inject constructor(
     }
     
     fun applyCalibrationResults() {
-        val results = _calibrationResults.value ?: return
-        
-        // In a real implementation, this would:
-        // 1. Update ThreatGeolocation with new path loss exponents
-        // 2. Save calibration parameters to SharedPreferences
-        // 3. Notify user that calibration has been applied
-        
+        if (_calibrationResults.value == null) return
         viewModelScope.launch {
-            _exportMessage.emit("Calibration results applied successfully")
+            _exportMessage.emit(if (calibrationService.saveFit()) "Calibration fit saved" else "No fit saved")
         }
     }
 }

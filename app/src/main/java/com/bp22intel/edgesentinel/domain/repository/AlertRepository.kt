@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -28,5 +28,6 @@ interface AlertRepository {
     /** Bulk-acknowledge all alerts for a cell tower CID. */
     suspend fun acknowledgeAllForCellId(cellId: Long)
     /** Bulk-acknowledge all alerts matching an SSID. */
+    suspend fun acknowledgeMatchingTarget(id: Long)
     suspend fun acknowledgeAllForSsid(ssid: String)
 }

@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  * Proprietary and confidential. See LICENSE.
  */
@@ -21,7 +21,7 @@ import java.io.IOException
  * Room migration tests. Builds a v8 database with representative alerts,
  * baseline stats, cell/travel data, migrates to v9, and asserts that old
  * rows survive and the new estimated_tower_positions table exists with the
- * correct schema. Also exercises the full 1..9 chain.
+ * correct schema. Also exercises the full 1..12 chain.
  */
 @RunWith(AndroidJUnit4::class)
 class MigrationTest {
@@ -35,6 +35,29 @@ class MigrationTest {
         emptyList(),
         FrameworkSQLiteOpenHelperFactory()
     )
+
+    @Test
+    fun migration10To12_keepsNewestMeasurementAndRowIdWithoutPublicCache() {
+        helper.createDatabase(dbName, 10).use { db ->
+            db.execSQL("INSERT INTO cells (id,cid,lac_tac,mcc,mnc,signal_strength,network_type,first_seen,last_seen,times_seen,earfcn,pci) " +
+                "VALUES (5,12345,678,310,260,-65,'LTE',300,400,3,100,55), (9,12345,678,310,260,-115,'GSM',100,200,1,200,66)")
+            db.execSQL("INSERT INTO alerts (id,timestamp,threat_type,severity,confidence,summary,details_json,cell_id,acknowledged) " +
+                "VALUES (1,400,'FAKE_BTS','HIGH','HIGH','test','{}',5,0),(2,400,'FAKE_BTS','HIGH','HIGH','test','{}',0,0)")
+        }
+        helper.runMigrationsAndValidate(dbName, 12, true, *Migrations.ALL).use { db ->
+            db.query("SELECT id,signal_strength,network_type,first_seen,last_seen,times_seen,pci FROM cells").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(listOf("5", "-65", "LTE", "100", "400", "4", "55"), (0..6).map(it::getString))
+                assertTrue(!it.moveToNext())
+            }
+            db.query("SELECT cell_id FROM alerts ORDER BY id").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(5, it.getInt(0))
+                assertTrue(it.moveToNext() && it.isNull(0))
+            }
+            db.query("SELECT name FROM sqlite_master WHERE name='known_towers'").use { assertTrue(!it.moveToFirst()) }
+        }
+    }
 
     @Test
     @Throws(IOException::class)
@@ -92,9 +115,9 @@ class MigrationTest {
 
     @Test
     @Throws(IOException::class)
-    fun migrateAll_1To9() {
+    fun migrateAll_1To12() {
         helper.createDatabase(dbName, 1).close()
         // Validate the full registered chain applies cleanly end to end.
-        helper.runMigrationsAndValidate(dbName, 9, true, *Migrations.ALL).close()
+        helper.runMigrationsAndValidate(dbName, 12, true, *Migrations.ALL).close()
     }
 }

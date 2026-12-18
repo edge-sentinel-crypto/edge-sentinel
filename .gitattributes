@@ -1,0 +1,2 @@
+# Gradle generates the Windows wrapper with CRLF, including on Linux.
+/gradlew.bat whitespace=cr-at-eol

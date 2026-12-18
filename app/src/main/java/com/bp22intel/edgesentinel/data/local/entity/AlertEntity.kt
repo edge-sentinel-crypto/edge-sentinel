@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -18,6 +18,7 @@ import androidx.room.PrimaryKey
 @Entity(
     tableName = "alerts",
     indices = [
+        Index(value = ["target_key"]),
         Index(name = "index_alerts_timestamp", value = ["timestamp"]),
         Index(name = "index_alerts_acknowledged_timestamp", value = ["acknowledged", "timestamp"]),
         Index(name = "index_alerts_cell_id", value = ["cell_id"]),
@@ -27,6 +28,7 @@ import androidx.room.PrimaryKey
 data class AlertEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
+    @ColumnInfo(name = "target_key") val targetKey: String? = null,
     val timestamp: Long,
     @ColumnInfo(name = "threat_type")
     val threatType: String,

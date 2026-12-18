@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -11,6 +11,7 @@
 package com.bp22intel.edgesentinel.ui.alerts
 
 import android.content.Intent
+import kotlinx.coroutines.launch
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -92,6 +93,7 @@ fun AlertListScreen(
     onNavigate: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val exportScope = androidx.compose.runtime.rememberCoroutineScope()
     val alerts by viewModel.alerts.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
     val selectedCategoryFilter by viewModel.selectedCategoryFilter.collectAsState()
@@ -275,8 +277,15 @@ fun AlertListScreen(
                 }
                 Button(
                     onClick = {
-                        val intent = alertExporter.shareCsvExport(alerts)
-                        context.startActivity(Intent.createChooser(intent, "Share CSV"))
+                        exportScope.launch {
+                            try {
+                                val intent = alertExporter.shareCsvExport(alerts)
+                                context.startActivity(Intent.createChooser(intent, "Share CSV"))
+                            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: Exception) {
+                                android.widget.Toast.makeText(context, "CSV export failed", android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        }
                     },
                     modifier = Modifier.weight(1f),
                     colors = ButtonDefaults.buttonColors(
@@ -342,7 +351,7 @@ fun AlertListScreen(
                     }
                 }
             } else {
-                // Swipe hint visibility — shows once then fades
+                // Swipe hint visibility - shows once then fades
                 var showSwipeHint by remember { mutableStateOf(true) }
                 LaunchedEffect(Unit) {
                     delay(3000)

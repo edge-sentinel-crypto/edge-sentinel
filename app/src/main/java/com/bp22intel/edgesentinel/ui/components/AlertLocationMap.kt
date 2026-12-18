@@ -1,5 +1,5 @@
 /*
- * Edge Sentinel — Cellular Threat Detection for Android
+ * Edge Sentinel - Cellular Threat Detection for Android
  * Copyright (C) 2024-2026 BP22 Intel. All Rights Reserved.
  *
  * This software is proprietary and confidential. Unauthorized copying,
@@ -107,8 +107,8 @@ fun AlertLocationMap(
             setMultiTouchControls(true)
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             setBackgroundColor(0xFF1a1a2e.toInt())
-            minZoomLevel = 5.0
-            maxZoomLevel = 19.0
+
+
         }
     }
 
@@ -174,7 +174,7 @@ fun AlertLocationMap(
     // Animate to new position when latitude/longitude/accuracy changes
     LaunchedEffect(latitude, longitude, accuracyM, userLat, userLng) {
         if (!isInitialized) {
-            // First render — snap to position
+            // First render - snap to position
             val threatPoint = GeoPoint(latitude, longitude)
             threatMarker.position = threatPoint
             threatMarker.title = label
